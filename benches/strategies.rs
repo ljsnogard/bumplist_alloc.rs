@@ -14,6 +14,10 @@
 //! - **操作耗时**：`ROUNDS` 次取最优的整段耗时（µs）与 ns/op；
 //! - **峰值页数**：用计数分配器记录 `allocs - deallocs` 的最大值（即峰值内存）。
 //!
+//! 末尾额外给出与 `bumpalo` 的**纯 bump 基线对比**（512×16B，只分配、最后整体释放）：
+//! bumpalo 是单线程 `!Sync` 的 bump 分配器，本 crate 的 `BumpListAlloc` 是 `Send + Sync`
+//! 的线程安全版本，二者差距主要反映每分配的锁/原子开销。
+//!
 //! 运行：
 //!
 //! ```bash
@@ -33,6 +37,7 @@ use std::{
     vec::Vec,
 };
 
+use bumpalo::Bump;
 #[cfg(feature = "tree_index")]
 use bumplist_alloc::TreeFit;
 use bumplist_alloc::{
@@ -302,6 +307,58 @@ fn measure_<S: FreeListStrategy>(scenario: Scenario) -> (Duration, usize) {
     (best, state.peak())
 }
 
+/// 纯分配吞吐（只分配、不 dealloc，最后整体释放）：512×16B。
+///
+/// 用于和 bumpalo 做「纯 bump」基线对比；返回 `(best-of-ROUNDS 耗时, 峰值内存字节)`。
+fn measure_alloc_only_<S: FreeListStrategy>() -> (Duration, usize) {
+    let layout = layout_of(16);
+    let mut best = Duration::MAX;
+    for _ in 0..ROUNDS {
+        let bump =
+            BumpListAlloc::with_strategy::<S, Global>(Global, PAGE).expect("1 KiB 页应当受支持");
+        let start = Instant::now();
+        for _ in 0..512 {
+            std::hint::black_box(Allocator::allocate(&bump, layout).expect("分配应当成功"));
+        }
+        best = best.min(start.elapsed());
+        drop(bump);
+    }
+
+    let state = Arc::new(PeakState::default());
+    let alloc = PeakAlloc {
+        state_: Arc::clone(&state),
+    };
+    let bump =
+        BumpListAlloc::with_strategy::<S, PeakAlloc>(alloc, PAGE).expect("1 KiB 页应当受支持");
+    for _ in 0..512 {
+        std::hint::black_box(Allocator::allocate(&bump, layout).expect("分配应当成功"));
+    }
+    let bytes = state.peak() * PAGE.bytes();
+    drop(bump);
+    (best, bytes)
+}
+
+/// 用 bumpalo 跑同一份纯 bump 负载；`capacity` 为 `None` 时用 bumpalo 默认 chunk 策略。
+fn measure_bumpalo_(capacity: Option<usize>) -> (Duration, usize) {
+    let layout = layout_of(16);
+    let mut best = Duration::MAX;
+    let mut bytes = 0;
+    for _ in 0..ROUNDS {
+        let bump = match capacity {
+            Some(capacity) => Bump::with_capacity(capacity),
+            None => Bump::new(),
+        };
+        let start = Instant::now();
+        for _ in 0..512 {
+            std::hint::black_box(bump.alloc_layout(layout));
+        }
+        best = best.min(start.elapsed());
+        bytes = bump.allocated_bytes();
+        drop(bump);
+    }
+    (best, bytes)
+}
+
 struct Row {
     strategy: &'static str,
     elapsed: Duration,
@@ -365,4 +422,29 @@ fn main() {
             );
         }
     }
+
+    // bumpalo 基线：同一份「512×16B、只分配、最后整体释放」负载。
+    println!();
+    println!("### 纯 bump 基线对比（512×16B，只分配、最后整体释放，无 dealloc）");
+    println!();
+    println!("| 分配器 | 分配耗时 (µs) | 峰值内存 (KB) |");
+    println!("| --- | ---: | ---: |");
+    let (n_us, n_bytes) = measure_alloc_only_::<NoFreeList>();
+    println!(
+        "| bumplist NoFreeList (P1K) | {:.1} | {:.1} |",
+        n_us.as_secs_f64() * 1e6,
+        n_bytes as f64 / 1024.0
+    );
+    let (b_us, b_bytes) = measure_bumpalo_(None);
+    println!(
+        "| bumpalo (default chunk) | {:.1} | {:.1} |",
+        b_us.as_secs_f64() * 1e6,
+        b_bytes as f64 / 1024.0
+    );
+    let (b1_us, b1_bytes) = measure_bumpalo_(Some(1024));
+    println!(
+        "| bumpalo (with_capacity 1KiB) | {:.1} | {:.1} |",
+        b1_us.as_secs_f64() * 1e6,
+        b1_bytes as f64 / 1024.0
+    );
 }

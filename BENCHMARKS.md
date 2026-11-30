@@ -1,6 +1,6 @@
 # bumplist-alloc 策略对比基准报告
 
-- 状态：**持续记录**（2026-11-30 第二版：页级尺寸类索引 + 合并 + bump 空隙回填）
+- 状态：**持续记录**（2026-12-01 第三版：加入 bumpalo 纯 bump 基线对比）
 - 对应实现：`feat/segmented-fit` 分支（基线：`exp/free-list-tree-index` @ `e13e221`）；
   `TreeFit` 需开启 `tree_index` 特性
 - 运行环境：本机 x86_64 Linux，`cargo bench`（release/bench profile），页大小 `PageSize::P1K`
@@ -105,6 +105,28 @@
 | `churn` / `recommend` 峰值页数 | 13 / 7 | 不劣化 | **13 / 7** | ✅ |
 | 测试 / 静态检查 | 全绿 | 全绿 | 全绿（含 Miri 非 tree 部分） | ✅ |
 
+### 3.4 与 bumpalo 的纯 bump 基线对比
+
+同一份「512×16B、只分配、最后整体释放（无 dealloc）」负载，对比本 crate 的纯 bump
+路径与 [bumpalo](https://crates.io/crates/bumpalo)（3.20.4）：
+
+| 分配器 | 分配耗时 (µs) | 峰值内存 (KB) |
+| --- | ---: | ---: |
+| bumplist `NoFreeList`（P1K） | 26.8 | 13.0 |
+| bumpalo（default chunk） | **2.9** | 15.2 |
+| bumpalo（`with_capacity(1024)`） | **2.6** | 13.8 |
+
+结论：
+
+- **纯分配吞吐**：bumpalo 约 **9–10×** 快于本 crate 的 `NoFreeList`（2.9 µs vs 26.8 µs）。
+  差距主要来自本 crate 每次分配都要走 `list lock → try_lock 页锁 → 释放` 的原子协议
+  （约 4 次原子操作），而 bumpalo 是单线程 `!Sync`、无锁的 bump；这不是算法差异，而是
+  **线程安全的价格**。
+- **峰值内存**：两者相当（13.0 vs 13.8/15.2 KB）；bumpalo 默认 chunk 因指数扩容略多。
+- 这是**纯 bump 基线**：bumpalo 不支持单块回收/复用（只有 `reset` 整体重置），因此无法
+  参与 `churn` / `recommend` / `fragmentation` 等需要中途复用的场景；本 crate 的 free-list
+  策略在这些场景的价值见 §3.1 / §3.2。
+
 ## 4. 分析
 
 1. **页选择从 O(页数) 降到近 O(1)**：`MostFullFirst` / `SegregatedFit` 分别以
@@ -133,6 +155,14 @@
    437.4 µs、139 页（基线复测 389–427 µs；本轮块头前驱写入与释放分支可能带来少量
    开销）；在本轮改造后已不是碎片负载的最快策略，保留为实验性对照，后续可按 P2
    做批量入树 / provenance / 惰性重建。
+8. **纯 bump 仍有 ~9× 差距（与 bumpalo）**：§3.4 显示纯分配路径的主要成本是每分配的
+   原子锁协议（list lock + page lock），而非 bump 指针推进本身。可行的优化方向：
+   - 单线程 / 独占语境的免锁快路径（缓存 tail 页与 bump 游标，或提供一个 `!Sync` 专用
+     变体）；
+   - 把「尝试 tail 分配」的锁交互进一步压缩（例如每个句柄缓存当前 bump 页，减少 list
+     lock 获取）；
+   - 仅对真正并发的路径保留页锁/原子。
+   这属于 P3 的细化，下一轮可评估。
 
 ## 5. 使用建议
 
@@ -152,6 +182,8 @@
   见 [`dev-notes/tree-index-20261130-2120.md`](dev-notes/tree-index-20261130-2120.md)）。
 - 页级索引模式会为第一页多申请约 3.2 KiB 扩展区；对 P1K 这种小页 arena 是明显的内存
   开销，对 P4K 及以上可忽略。若后续需要，可把索引容量做成可配置或按页大小缩放。
+- **纯 bump 与 bumpalo 对比**：本 crate 是 `Send + Sync` 线程安全实现，纯分配比无锁的
+  bumpalo 慢约 9–10×（§3.4）；这属于并发安全的代价，单线程场景可关注后续免锁快路径。
 - 本基准只覆盖单线程；多线程下的锁竞争（page lock / list lock）是另一维度，后续可补充
   `larson` / `xmalloc-test` 风格的并发场景。
 
@@ -161,7 +193,7 @@
 # 全五种策略（需要 tree_index 特性与 bplus_tree_cmp 本地依赖）
 cargo bench --features tree_index --bench strategies
 
-# 前四种策略（默认构建，无额外依赖）
+# 前四种策略（默认构建，无额外依赖）；末尾也会输出 bumpalo 纯 bump 基线对比
 cargo bench --bench strategies
 
 # criterion 微基准（bump / churn，含 ns/op 置信区间）

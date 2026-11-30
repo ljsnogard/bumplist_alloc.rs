@@ -35,6 +35,8 @@ harness = false
 
 [dev-dependencies]
 criterion = "0.5"
+# 仅基准使用：把 bumpalo 作为纯 bump 基线的对照。
+bumpalo = "3"
 
 [dependencies]
 # 仅在 `tree_index` 特性下启用：用 B 树索引空闲块尺寸（实验）。
