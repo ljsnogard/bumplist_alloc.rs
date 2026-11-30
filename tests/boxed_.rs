@@ -27,11 +27,15 @@ use std::{
     },
 };
 
-use bumplist_alloc::{Box, BumpListAlloc, PageSize};
+use bumplist_alloc::{Box, BumpListAlloc, FreeListStrategy, NoFreeList, PageSize};
 
-/// 在任意 `BumpListAlloc<A>` 中分配一个 `T`，返回拥有它的 `Box`。
-fn in_arena_with_<'a, A: Allocator + Send, T>(arena: &'a BumpListAlloc<A>, value: T) -> Box<'a, T> {
-    let block = <&BumpListAlloc<A> as Allocator>::allocate(&arena, Layout::new::<T>())
+/// 在任意 `BumpListAlloc<S, A>` 中分配一个 `T`，返回拥有它的 `Box`。
+fn in_arena_with_<'a, S, A, T>(arena: &'a BumpListAlloc<S, A>, value: T) -> Box<'a, T>
+where
+    S: FreeListStrategy,
+    A: Allocator + Send,
+{
+    let block = <&BumpListAlloc<S, A> as Allocator>::allocate(&arena, Layout::new::<T>())
         .expect("arena 分配应当成功");
     // SAFETY: `block` 来自 `arena` 且按 `Layout::new::<T>()` 分配；这里写入一次并
     // 立即交给 `Box` 独占。
@@ -495,7 +499,7 @@ unsafe impl Allocator for CellAlloc {
 ///   is reported.
 #[test]
 fn send_not_sync_arena_() {
-    assert_send_sync_::<&BumpListAlloc<CellAlloc>>();
+    assert_send_sync_::<&BumpListAlloc<NoFreeList, CellAlloc>>();
 
     let arena =
         BumpListAlloc::new_in(CellAlloc(Cell::new(0)), PageSize::P1K).expect("1 KiB 页应当受支持");

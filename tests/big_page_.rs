@@ -12,10 +12,10 @@ use std::{
     vec::Vec,
 };
 
-use bumplist_alloc::{BumpListAlloc, PageSize};
+use bumplist_alloc::{BumpListAlloc, NoFreeList, PageSize};
 use common::CountingAlloc;
 
-type TestBump = BumpListAlloc<CountingAlloc>;
+type TestBump = BumpListAlloc<NoFreeList, CountingAlloc>;
 
 /// 一块仍然活跃的测试分配。
 struct LiveBlock {

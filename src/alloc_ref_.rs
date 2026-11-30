@@ -29,7 +29,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::BumpListAlloc;
+use crate::{BumpListAlloc, FreeListStrategy, NoFreeList};
 
 /// 把稳定 `Deref` 句柄适配成 [`Allocator`] / [`AllocatorClone`] 的薄包装。
 ///
@@ -60,18 +60,21 @@ use crate::BumpListAlloc;
 /// assert_eq!(&values[..], &[1, 2, 3]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct BumpListAllocRef<D, A = Global>
+pub struct BumpListAllocRef<D, S = NoFreeList, A = Global>
 where
-    D: Deref<Target = BumpListAlloc<A>>,
+    D: Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     inner_: D,
     _use_a_: PhantomData<fn() -> A>,
+    _use_s_: PhantomData<fn() -> S>,
 }
 
-impl<D, A> BumpListAllocRef<D, A>
+impl<D, S, A> BumpListAllocRef<D, S, A>
 where
-    D: Deref<Target = BumpListAlloc<A>>,
+    D: Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     /// 由 `Deref<Target = BumpListAlloc>` 句柄构造。
@@ -83,6 +86,7 @@ where
         BumpListAllocRef {
             inner_: inner,
             _use_a_: PhantomData,
+            _use_s_: PhantomData,
         }
     }
 
@@ -97,22 +101,25 @@ where
     }
 }
 
-impl<D, A> Clone for BumpListAllocRef<D, A>
+impl<D, S, A> Clone for BumpListAllocRef<D, S, A>
 where
-    D: Clone + Deref<Target = BumpListAlloc<A>>,
+    D: Clone + Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     fn clone(&self) -> Self {
         BumpListAllocRef {
             inner_: self.inner_.clone(),
             _use_a_: PhantomData,
+            _use_s_: PhantomData,
         }
     }
 }
 
-impl<D, A> Deref for BumpListAllocRef<D, A>
+impl<D, S, A> Deref for BumpListAllocRef<D, S, A>
 where
-    D: Deref<Target = BumpListAlloc<A>>,
+    D: Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     type Target = D::Target;
@@ -122,9 +129,10 @@ where
     }
 }
 
-impl<D, A> fmt::Debug for BumpListAllocRef<D, A>
+impl<D, S, A> fmt::Debug for BumpListAllocRef<D, S, A>
 where
-    D: Deref<Target = BumpListAlloc<A>> + fmt::Debug,
+    D: Deref<Target = BumpListAlloc<S, A>> + fmt::Debug,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -137,30 +145,33 @@ where
 // SAFETY: 所有方法都转发给 `&*self.inner_` 的 `Allocator` 实现；`D` 的 `Deref`
 // 必须交出同一个 `BumpListAlloc`，而 `BumpListAlloc` 的页与 Core 都在堆上，句柄移动
 // 不会影响它们。
-unsafe impl<D, A> Allocator for BumpListAllocRef<D, A>
+unsafe impl<D, S, A> Allocator for BumpListAllocRef<D, S, A>
 where
-    D: Deref<Target = BumpListAlloc<A>>,
+    D: Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let bump: &BumpListAlloc<A> = self.inner_.deref();
-        <&BumpListAlloc<A> as Allocator>::allocate(&bump, layout)
+        let bump: &BumpListAlloc<S, A> = self.inner_.deref();
+        <&BumpListAlloc<S, A> as Allocator>::allocate(&bump, layout)
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        let bump: &BumpListAlloc<A> = self.inner_.deref();
+        let bump: &BumpListAlloc<S, A> = self.inner_.deref();
         // SAFETY: 调用方保证 ptr/layout 来自本分配器；本实现转发给同一个底层分配器。
-        unsafe { <&BumpListAlloc<A> as Allocator>::deallocate(&bump, ptr, layout) }
+        unsafe { <&BumpListAlloc<S, A> as Allocator>::deallocate(&bump, ptr, layout) }
     }
 }
 
 // SAFETY: `D: Clone` 的克隆必须指向同一个 arena（见 `new` 的说明）；
 // 克隆出来的包装共享同一个底层 arena，因此任意 clone 都能释放另一 clone 分配的块。
-unsafe impl<D, A> AllocatorClone for BumpListAllocRef<D, A>
+unsafe impl<D, S, A> AllocatorClone for BumpListAllocRef<D, S, A>
 where
-    D: Clone + Deref<Target = BumpListAlloc<A>>,
+    D: Clone + Deref<Target = BumpListAlloc<S, A>>,
+    S: FreeListStrategy,
     A: AllocatorClone + Send,
-{}
+{
+}
 
 #[cfg(feature = "denco_arena")]
 mod denco_impls_ {
@@ -170,18 +181,21 @@ mod denco_impls_ {
 
     use super::*;
 
-    impl<'alloc, D, A> TrArena<'alloc> for BumpListAllocRef<D, A>
+    impl<'alloc, D, S, A> TrArena<'alloc> for BumpListAllocRef<D, S, A>
     where
-        D: 'alloc + Deref<Target = BumpListAlloc<A>>,
+        D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
+        S: 'alloc + FreeListStrategy,
         A: 'alloc + Allocator + Send,
     {
-        type Error = <BumpListAlloc<A> as TrArena<'alloc>>::Error;
+        type Error = <BumpListAlloc<S, A> as TrArena<'alloc>>::Error;
 
-        type Ref<T: 'alloc> = <BumpListAlloc<A> as TrArena<'alloc>>::Ref<T>
+        type Ref<T: 'alloc>
+            = <BumpListAlloc<S, A> as TrArena<'alloc>>::Ref<T>
         where
             Self: 'alloc;
 
-        type AllocValueAsync<'a, T> = <BumpListAlloc<A> as TrArena<'alloc>>::AllocValueAsync<'a, T>
+        type AllocValueAsync<'a, T>
+            = <BumpListAlloc<S, A> as TrArena<'alloc>>::AllocValueAsync<'a, T>
         where
             'alloc: 'a,
             T: 'alloc + 'a,
@@ -193,17 +207,19 @@ mod denco_impls_ {
             T: 'alloc + 'a,
             Self: 'alloc + 'a,
         {
-            let bump: &'alloc BumpListAlloc<A> = self.inner_.deref();
+            let bump: &'alloc BumpListAlloc<S, A> = self.inner_.deref();
             TrArena::alloc_value_async(bump, value)
         }
     }
 
-    impl<'alloc, D, A> TrArenaBytes<'alloc> for BumpListAllocRef<D, A>
+    impl<'alloc, D, S, A> TrArenaBytes<'alloc> for BumpListAllocRef<D, S, A>
     where
-        D: 'alloc + Deref<Target = BumpListAlloc<A>>,
+        D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
+        S: 'alloc + FreeListStrategy,
         A: 'alloc + Allocator + Send,
     {
-        type AllocBytesAsync<'a> = <BumpListAlloc<A> as TrArenaBytes<'alloc>>::AllocBytesAsync<'a>
+        type AllocBytesAsync<'a>
+            = <BumpListAlloc<S, A> as TrArenaBytes<'alloc>>::AllocBytesAsync<'a>
         where
             'alloc: 'a,
             Self: 'alloc + 'a;
@@ -213,17 +229,18 @@ mod denco_impls_ {
             'alloc: 'a,
             Self: 'alloc + 'a,
         {
-            let bump: &'alloc BumpListAlloc<A> = self.inner_.deref();
+            let bump: &'alloc BumpListAlloc<S, A> = self.inner_.deref();
             TrArenaBytes::alloc_bytes_async(bump, src)
         }
     }
 
-    impl<'alloc, D, A> TrAllocSource<'alloc, BumpListAllocRef<D, A>> for BumpListAllocRef<D, A>
+    impl<'alloc, D, S, A> TrAllocSource<'alloc, BumpListAllocRef<D, S, A>> for BumpListAllocRef<D, S, A>
     where
-        D: 'alloc + Clone + Deref<Target = BumpListAlloc<A>>,
+        D: 'alloc + Clone + Deref<Target = BumpListAlloc<S, A>>,
+        S: 'alloc + FreeListStrategy,
         A: 'alloc + Allocator + Send,
     {
-        fn alloc_from(arena: &'alloc BumpListAllocRef<D, A>) -> Self {
+        fn alloc_from(arena: &'alloc BumpListAllocRef<D, S, A>) -> Self {
             arena.clone()
         }
     }

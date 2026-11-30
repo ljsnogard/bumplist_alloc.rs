@@ -15,11 +15,29 @@ use core::{
 use crate::big_page_::{BigGeometry, BigPage};
 use crate::{
     error_::BumpListAllocError,
+    free_list_::{FreeListConfig, FreeListMode, FreeListStrategy, NoFreeList},
     init_page_::InitPage,
-    page_::{CellIndex, PTR, Page},
+    page_::{CellIndex, PTR, Page, needed_span_},
+    page_index_::{INDEX_NONE, PAGE_CLASSES, PageIndex, class_of_},
     page_size_::PageSize,
     state_::{CoreLockGuard, CoreState},
 };
+#[cfg(feature = "tree_index")]
+use bplustree_cmp::{BTree, OrdComparer};
+
+/// B 树索引键：`(空闲块 span, 页地址, 块头 cell)`。按此字典序排列即以 span 为主序，
+/// 从而用 `range((needed, 0, 0)..)` 直接定位最小的可容纳空闲块（best-fit）。
+#[cfg(feature = "tree_index")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TreeKey {
+    span_: CellIndex,
+    cell_: CellIndex,
+    page_: usize,
+}
+
+/// `TreeFit` 策略使用的 B 树：键为 [`TreeKey`]，值为 `()`。
+#[cfg(feature = "tree_index")]
+type FreeTree = BTree<8, OrdComparer<TreeKey>, TreeKey, ()>;
 
 /// Page 链表的头尾；由 Core 的 list lock 保护。
 struct PageList {
@@ -75,10 +93,18 @@ pub(crate) struct BumpListCore {
     /// 低位引用计数；最高两位分别是 list / backing lock 标记。
     state_: CoreState,
     page_size_: PageSize,
+    /// free-list 的运行时配置（模式 + 选页/选块钩子）。
+    free_list_: FreeListConfig,
+    /// 页级索引扩展区指针；非索引模式为 `None`。它指向第一页 backing 内、Page 区
+    /// 之后的扩展区，生命周期与 Core 相同。
+    index_: Option<NonNull<PageIndex>>,
+    /// `TreeFit` 策略的全局 B 树索引（由 list lock 保护）。
+    #[cfg(feature = "tree_index")]
+    free_tree_: UnsafeCell<FreeTree>,
 }
 
 impl BumpListCore {
-    /// 用页大小、第一页指针与 backing fat 指针构造核心。
+    /// 用页大小、第一页指针、backing fat 指针与 free-list 配置构造核心。
     ///
     /// 调用方必须已经写入 `A`，并且 `backing` 指向该 `A`；`root_page` 必须位于
     /// `backing` 所在的第一页起始处。容量校验在 [`InitPage::new_`] 中完成。
@@ -86,6 +112,8 @@ impl BumpListCore {
         page_size: PageSize,
         root_page: NonNull<Page>,
         backing: NonNull<dyn Allocator>,
+        free_list: FreeListConfig,
+        index: Option<NonNull<PageIndex>>,
     ) -> Self {
         Self {
             root_page_: root_page,
@@ -95,12 +123,38 @@ impl BumpListCore {
             big_: UnsafeCell::new(PageList::empty_()),
             state_: CoreState::new(),
             page_size_: page_size,
+            free_list_: free_list,
+            index_: index,
+            #[cfg(feature = "tree_index")]
+            free_tree_: UnsafeCell::new(match FreeTree::new() {
+                Ok(tree) => tree,
+                Err(_) => unreachable!("TreeKey 布局总是合法"),
+            }),
         }
     }
 
     /// 当前实例的页大小。
     pub(crate) fn page_size_(&self) -> PageSize {
         self.page_size_
+    }
+
+    /// free-list 的实现模式。
+    pub(crate) fn free_list_mode_(&self) -> FreeListMode {
+        self.free_list_.mode_
+    }
+
+    /// 第一页 backing 申请 / 归还使用的字节数。
+    ///
+    /// 页级索引模式在 Page 区之后追加一段 [`PageIndex`] 扩展区；这段内存不属于
+    /// 可分配 cell，因此不会改变第一页容量，也不会增加峰值页数。其它模式与原来的
+    /// `page_size` 完全一致。
+    pub(crate) fn root_alloc_bytes_(&self) -> usize {
+        let extra = if self.free_list_.mode_.indexed() {
+            PageIndex::BYTES
+        } else {
+            0
+        };
+        self.page_size_.bytes() + extra
     }
 
     fn lock_list_(&self) -> CoreLockGuard<'_> {
@@ -221,12 +275,63 @@ impl BumpListCore {
         let page = self.create_page_()?;
         // SAFETY: page 刚创建、尚未挂链，独占访问。
         let page_ref = unsafe { page.as_ref() };
-        let Some(ptr) = page_ref.try_alloc_(page, layout) else {
+        let tracked = self.free_list_.mode_.uses_free_chain();
+        let ptr = if tracked {
+            page_ref.try_alloc_tracked_(page, layout, true)
+        } else {
+            // SAFETY: page 刚创建、尚未挂链，独占访问。
+            unsafe { page_ref.try_alloc_locked_(page, layout) }
+        };
+        let Some(ptr) = ptr else {
             self.dealloc_page_(page);
             return Err(AllocError);
         };
         self.link_after_(inner, tail, page);
         Ok(ptr)
+    }
+
+    /// 在链表锁内从旧页里找还有 bump 空间且能放下 `layout` 的页。
+    ///
+    /// 分配器通常只在 tail 页 bump；tail 放不下时旧页可能还留有不足以放当时大请求、
+    /// 但足以放更小请求的空隙。按链头到链尾扫描一次，把这些残余空隙利用起来，可以
+    /// 显著减少“大请求开新页后，小请求无法回填”造成的页浪费。这里只做 bump 分配，
+    /// 不触碰空闲链 / 页级索引。
+    ///
+    /// 调用方必须持有链表锁；本方法对每页只用 `try_lock`。
+    fn scan_bump_page_locked_(
+        &self,
+        layout: Layout,
+        skip: NonNull<Page>,
+    ) -> Option<(NonNull<Page>, NonNull<u8>)> {
+        // SAFETY: 调用方持有链表锁。
+        let inner = unsafe { &*self.inner_.get() };
+        // 从 tail 向前扫：新开页通常由「放不下的大请求」触发，刚创建的旧页往往还留着
+        // 可容纳小请求的 bump 空隙，反向扫描通常几步就能命中。
+        let mut cursor = inner.tail_;
+        while let Option::Some(page) = cursor {
+            // SAFETY: 链表锁保证 page 存活。
+            let page_ref = unsafe { page.as_ref() };
+            // SAFETY: 链表锁保证 links_ 没有并发写。
+            let prev = unsafe { page_ref.prev_() };
+            if page != skip
+                && let Option::Some(guard) = page_ref.try_lock_()
+            {
+                // SAFETY: 持有页锁，page 有效。
+                let ptr = unsafe {
+                    page_ref.try_alloc_locked_tracked_(
+                        page,
+                        layout,
+                        self.free_list_.mode_.uses_free_chain(),
+                    )
+                };
+                drop(guard);
+                if let Option::Some(ptr) = ptr {
+                    return Option::Some((page, ptr));
+                }
+            }
+            cursor = prev;
+        }
+        Option::None
     }
 
     /// 单块是否可能放进一个普通空页（只按数据 cell 做保守下界检查）。
@@ -337,6 +442,543 @@ impl BumpListCore {
         NonNull::slice_from_raw_parts(ptr, len)
     }
 
+    /// 从各页的空闲链中选页并分配（free-list 复用）。
+    ///
+    /// 持有链表锁扫描所有页，用 `prefer_page_` 选「最优且能容纳」的页；再 `try_lock` 该
+    /// 页并在页锁内从空闲链分配（含拆分）。找不到可容纳的空闲块时返回 [`None`]，由调用
+    /// 方回退到 bump 路径。
+    fn allocate_free_list_(&self, layout: Layout) -> Option<NonNull<u8>> {
+        loop {
+            let list_guard = self.lock_list_();
+            let best = self.scan_best_page_locked_(layout);
+            let Some(best_page) = best else {
+                drop(list_guard);
+                return None;
+            };
+            // SAFETY: best_page 在链表上，链表锁保证其存活。
+            let page_ref = unsafe { best_page.as_ref() };
+            // 持有链表锁时只 try_lock；失败则释放链表锁后重试。
+            let Some(page_guard) = page_ref.try_lock_() else {
+                drop(list_guard);
+                spin_loop();
+                continue;
+            };
+            drop(list_guard);
+
+            // SAFETY: 持有页锁，页不会被摘链释放；从该页空闲链分配（含拆分）。
+            let ptr = unsafe {
+                page_ref.try_alloc_free_locked_(
+                    best_page,
+                    layout,
+                    self.free_list_.prefer_block_,
+                    false,
+                )
+            };
+            drop(page_guard);
+            if let Some(ptr) = ptr {
+                return Some(ptr);
+            }
+            // 竞争导致该页空闲链变化：重试。
+            spin_loop();
+        }
+    }
+
+    /// 在链表锁内扫描所有页，返回「最优先且空闲链能容纳 `layout`」的页。
+    ///
+    /// 对每页 `try_lock` 读其 `returned_` 与空闲链；拿不到页锁的页跳过（正被并发分配 /
+    /// 释放）。用 `prefer_page_` 比较候选页的空闲 cell 数。没有可用页时返回 [`None`]。
+    fn scan_best_page_locked_(&self, layout: Layout) -> Option<NonNull<Page>> {
+        // SAFETY: 调用方持有链表锁。
+        let inner = unsafe { &*self.inner_.get() };
+        let mut cursor = inner.head_;
+        let mut best: Option<(NonNull<Page>, CellIndex)> = None;
+        while let Some(page) = cursor {
+            // SAFETY: 链表锁保证 page 存活。
+            let page_ref = unsafe { page.as_ref() };
+            if let Some(page_guard) = page_ref.try_lock_() {
+                // SAFETY: 持有页锁。
+                let free_cells = unsafe { page_ref.returned_locked_() };
+                // SAFETY: 持有页锁；free_cells > 0 是「有空闲块」的快速路径。
+                let fits = free_cells > 0
+                    // SAFETY: 持有页锁；free_max_ 快速判断能否放下。
+                    && unsafe { page_ref.free_list_fits_locked_(layout) };
+                if fits {
+                    match best {
+                        None => best = Some((page, free_cells)),
+                        Some((_, best_free)) => {
+                            if (self.free_list_.prefer_page_)(free_cells, best_free) {
+                                best = Some((page, free_cells));
+                            }
+                        }
+                    }
+                }
+                drop(page_guard);
+            }
+            // SAFETY: 链表锁保证 links_ 没有并发写。
+            cursor = unsafe { page_ref.next_() };
+        }
+        best.map(|(page, _)| page)
+    }
+
+    /// 第一页扩展区里的页级尺寸类索引。
+    ///
+    /// 只有 [`FreeListMode::indexed`] 模式才会在构造时分配并初始化扩展区；其它模式
+    /// 调用本方法是逻辑错误，`debug_assert` 会在测试中暴露它。
+    fn page_index_(&self) -> &PageIndex {
+        debug_assert!(self.free_list_.mode_.indexed());
+        // SAFETY: 索引模式在构造时把第一页 backing 多申请了 `PageIndex::BYTES`
+        // 字节，并在 `InitPage::new_` 中初始化；`index_` 指针在 Core 生命周期内
+        // 稳定、按 `PageIndex` 对齐。
+        unsafe {
+            self.index_
+                .expect("indexed mode must have an index")
+                .as_ref()
+        }
+    }
+
+    /// 第一页扩展区索引的可变视图；仅用于在链表锁内修改。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有链表锁（页级索引的唯一保护锁），且不得同时持有 `page_index_`
+    /// 返回的共享引用。
+    // 索引位于首屏扩展区、生命周期与 Core 相同；`&self` 只是访问入口，独占性由链表锁
+    // 与调用方的 unsafe 契约保证，因此这里返回可变引用是安全的。
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn page_index_mut_(&self) -> &mut PageIndex {
+        debug_assert!(self.free_list_.mode_.indexed());
+        // SAFETY: 由调用方保证链表锁与独占性。
+        unsafe {
+            self.index_
+                .expect("indexed mode must have an index")
+                .cast::<PageIndex>()
+                .as_mut()
+        }
+    }
+
+    /// 页级索引键：`Segregated` 用 `free_max_`，其它索引模式用 `returned_`。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有 `page` 的页锁。
+    unsafe fn page_key_locked_(&self, page: NonNull<Page>) -> CellIndex {
+        // SAFETY: 调用方持有页锁。
+        let page_ref = unsafe { page.as_ref() };
+        match self.free_list_.mode_ {
+            FreeListMode::Segregated => unsafe { page_ref.free_max_locked_() },
+            FreeListMode::MostFull | FreeListMode::LeastFull => unsafe {
+                page_ref.returned_locked_()
+            },
+            _ => 0,
+        }
+    }
+
+    /// 把 `page` 插入页级索引的当前尺寸类。
+    ///
+    /// 节点槽位用尽时页保持“未索引”状态，分配路径会回退到线性扫描；不会破坏正确性。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须同时持有链表锁与 `page` 的页锁；页级索引由链表锁保护。
+    unsafe fn index_insert_(&self, page: NonNull<Page>) {
+        let mode = self.free_list_.mode_;
+        if !mode.indexed() {
+            return;
+        }
+        // SAFETY: 调用方持有链表锁。
+        let page_slot = unsafe { page.as_ref().index_slot_() };
+        if page_slot != INDEX_NONE {
+            // 已在索引中（例如同一页的重复插入防御）。
+            return;
+        }
+        // SAFETY: 调用方持有页锁。
+        let key = unsafe { self.page_key_locked_(page) };
+        if key == 0 {
+            return;
+        }
+        let class = class_of_(key);
+        // SAFETY: 调用方持有链表锁。
+        let index = unsafe { self.page_index_mut_() };
+        let Some(slot) = index.alloc_slot_() else {
+            return;
+        };
+        let head = index.class_head_(class);
+        index.set_slot_page_(slot, page);
+        index.set_slot_links_(slot, INDEX_NONE, head);
+        if head != INDEX_NONE {
+            let (head_prev, head_next) = index.slot_links_(head);
+            debug_assert_eq!(head_prev, INDEX_NONE);
+            index.set_slot_links_(head, slot, head_next);
+        }
+        index.set_class_head_(class, slot);
+        // SAFETY: 调用方持有链表锁。
+        unsafe { page.as_ref().set_index_slot_(slot) };
+    }
+
+    /// 从页级索引摘除 `page`；页不在索引中时什么也不做。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须同时持有链表锁与 `page` 的页锁。
+    unsafe fn index_remove_(&self, page: NonNull<Page>) {
+        // SAFETY: 调用方持有页锁。
+        let slot = unsafe { page.as_ref().index_slot_() };
+        if slot == INDEX_NONE {
+            return;
+        }
+        // SAFETY: 调用方持有链表锁。
+        let index = unsafe { self.page_index_mut_() };
+        let Some(index_page) = index.slot_page_(slot) else {
+            debug_assert!(false, "index slot has no page");
+            return;
+        };
+        debug_assert_eq!(index_page, page);
+        // SAFETY: 调用方持有页锁。
+        let key = unsafe { self.page_key_locked_(page) };
+        let class = class_of_(key);
+        let (prev, next) = index.slot_links_(slot);
+        if prev == INDEX_NONE {
+            debug_assert_eq!(index.class_head_(class), slot);
+            index.set_class_head_(class, next);
+        } else {
+            let (prev_prev, _prev_next) = index.slot_links_(prev);
+            index.set_slot_links_(prev, prev_prev, next);
+        }
+        if next != INDEX_NONE {
+            let (_next_prev, next_next) = index.slot_links_(next);
+            index.set_slot_links_(next, prev, next_next);
+        }
+        index.free_slot_(slot);
+        // SAFETY: 调用方持有链表锁。
+        unsafe { page.as_ref().set_index_slot_(INDEX_NONE) };
+    }
+
+    /// 在页级索引里找「能容纳 `need` 个 cell 的最优先页」。
+    ///
+    /// `MostFull` / `Segregated` 从最小可用类向上找，`LeastFull` 从最大类向下找；
+    /// 同一类内分别取 `returned_` 最小 / 最大的候选页（`Segregated` 取最小，尽量把
+    /// 空闲集中到更满的页）。
+    fn find_indexed_page_(&self, need: CellIndex) -> Option<NonNull<Page>> {
+        let mode = self.free_list_.mode_;
+        let index = self.page_index_();
+        let start = class_of_(need);
+
+        let scan_class = |class: usize| -> Option<NonNull<Page>> {
+            let mut best: Option<(NonNull<Page>, CellIndex)> = None;
+            let mut slot = index.class_head_(class);
+            while slot != INDEX_NONE {
+                let next = index.slot_links_(slot).1;
+                let Some(page) = index.slot_page_(slot) else {
+                    break;
+                };
+                // SAFETY: 链表锁保证 page 存活。
+                let page_ref = unsafe { page.as_ref() };
+                if let Option::Some(guard) = page_ref.try_lock_() {
+                    // SAFETY: 持有页锁。
+                    let has_free = unsafe { page_ref.has_free_locked_() };
+                    // SAFETY: 持有页锁。
+                    let free_max = unsafe { page_ref.free_max_locked_() };
+                    if has_free && free_max >= need {
+                        let key = match mode {
+                            FreeListMode::Segregated => free_max,
+                            _ => unsafe { page_ref.returned_locked_() },
+                        };
+                        let better = match best {
+                            Option::None => true,
+                            Option::Some((_, best_key)) => match mode {
+                                FreeListMode::LeastFull => key > best_key,
+                                _ => key < best_key,
+                            },
+                        };
+                        if better {
+                            best = Option::Some((page, key));
+                        }
+                    }
+                    drop(guard);
+                }
+                slot = next;
+            }
+            best.map(|(page, _)| page)
+        };
+
+        match mode {
+            FreeListMode::LeastFull => {
+                let mut upper = PAGE_CLASSES - 1;
+                loop {
+                    let class = index.prev_class_(upper)?;
+                    if class < start {
+                        return Option::None;
+                    }
+                    if let Option::Some(page) = scan_class(class) {
+                        return Option::Some(page);
+                    }
+                    if class == 0 {
+                        return Option::None;
+                    }
+                    upper = class - 1;
+                }
+            }
+            _ => {
+                let mut class = index.next_class_(start)?;
+                loop {
+                    if let Option::Some(page) = scan_class(class) {
+                        return Option::Some(page);
+                    }
+                    class += 1;
+                    class = index.next_class_(class)?;
+                }
+            }
+        }
+    }
+
+    /// 页级索引模式的分配入口：选页 → 摘索引 → 页锁内 best-fit 拆分 → 重新入索引。
+    ///
+    /// 索引节点用尽或索引里没有候选时，回退到一次线性页扫描（正确性不变，只是复杂度
+    /// 退化为旧策略）。
+    fn allocate_indexed_(&self, layout: Layout) -> Option<NonNull<u8>> {
+        let need = needed_span_(layout);
+        loop {
+            let list_guard = self.lock_list_();
+            let page = match self.find_indexed_page_(need) {
+                Option::Some(page) => page,
+                Option::None => {
+                    // 只有在索引槽位曾经耗尽、存在未索引页时才线性兜底；正常情况下
+                    // 索引为空意味着没有可复用页，直接回退 bump，避免每次新页分配都
+                    // 扫描全部页。
+                    if !self.page_index_().overflow_() {
+                        drop(list_guard);
+                        return Option::None;
+                    }
+                    match self.scan_best_page_locked_(layout) {
+                        Option::Some(page) => page,
+                        Option::None => {
+                            drop(list_guard);
+                            return Option::None;
+                        }
+                    }
+                }
+            };
+            // SAFETY: page 在链表上，链表锁保证其存活。
+            let page_ref = unsafe { page.as_ref() };
+            // 持有链表锁时只 try_lock；失败则释放链表锁后重试。
+            let Some(page_guard) = page_ref.try_lock_() else {
+                drop(list_guard);
+                spin_loop();
+                continue;
+            };
+            // 防御性复核：期间链表锁一直持有，其它线程无法改变空闲元数据。
+            // SAFETY: 持有页锁。
+            let has_free = unsafe { page_ref.has_free_locked_() };
+            // SAFETY: 持有页锁。
+            let free_max = unsafe { page_ref.free_max_locked_() };
+            if !has_free || free_max < need {
+                drop(page_guard);
+                drop(list_guard);
+                spin_loop();
+                continue;
+            }
+            // SAFETY: 持有链表锁与页锁；page 若在索引中会被摘除。
+            unsafe { self.index_remove_(page) };
+            // SAFETY: 持有页锁；链按 span 升序，first-fit 即 best-fit。
+            let ptr = unsafe {
+                page_ref.try_alloc_free_locked_(page, layout, self.free_list_.prefer_block_, true)
+            };
+            match ptr {
+                Option::Some(ptr) => {
+                    // SAFETY: 持有链表锁与页锁。
+                    if unsafe { page_ref.has_free_locked_() } {
+                        unsafe { self.index_insert_(page) };
+                    }
+                    drop(page_guard);
+                    drop(list_guard);
+                    return Option::Some(ptr);
+                }
+                Option::None => {
+                    // need 是安全上界，正常不会失败（例如极端对齐导致地址溢出）。
+                    // 重新入索引后退出索引路径，交给 bump 路径返回错误/继续分配，
+                    // 避免对同一页无限重试。
+                    // SAFETY: 持有链表锁与页锁。
+                    if unsafe { page_ref.has_free_locked_() } {
+                        unsafe { self.index_insert_(page) };
+                    }
+                    drop(page_guard);
+                    drop(list_guard);
+                    return Option::None;
+                }
+            }
+        }
+    }
+
+    /// 页级索引模式的释放入口：链表锁 + 页锁内「摘索引 → 合并/入链 → 重新入索引」。
+    ///
+    /// 锁序固定为链表锁 → 页锁；页级索引只由链表锁保护，页内空闲链只由页锁保护。
+    /// 这里在持有链表锁时使用阻塞页锁：其它线程持有页锁时不会反过来等待链表锁
+    /// （分配路径在持有链表锁时只使用 `try_lock`），因此不会形成 ABBA 死锁。
+    ///
+    /// # Safety
+    ///
+    /// 必须满足 `Allocator::deallocate` 的契约；`page` 是有效 Page 首指针，
+    /// `header_cell` 是刚释放块的块头。
+    pub(crate) unsafe fn release_indexed_page_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+    ) -> bool {
+        let mode = self.free_list_.mode_;
+        debug_assert!(mode.indexed());
+        let list_guard = self.lock_list_();
+        // SAFETY: page 有效且块刚刚释放，页不会被回收。
+        let page_ref = unsafe { page.as_ref() };
+        let page_guard = page_ref.lock_();
+        // 若页当前在索引中，先摘除，再改空闲元数据，避免尺寸类与 key 不一致。
+        // SAFETY: 持有链表锁与页锁。
+        unsafe { self.index_remove_(page) };
+        // SAFETY: 持有页锁；合并/入链/空页重置都在页锁内完成。
+        let (became_empty, _span) =
+            unsafe { page_ref.release_free_list_locked_(page, header_cell, mode) };
+        // SAFETY: 持有页锁。
+        if !became_empty && unsafe { page_ref.has_free_locked_() } {
+            // SAFETY: 持有链表锁与页锁。
+            unsafe { self.index_insert_(page) };
+        }
+        drop(page_guard);
+        drop(list_guard);
+
+        if became_empty {
+            // cleanup 会重新取链表锁 / 页锁并复核空页状态，必要时把页归还 backing。
+            // 索引中已没有该页（free_count_ == 0）。
+            self.cleanup_empty_page_(page);
+        }
+        became_empty
+    }
+
+    /// 把一个刚释放的块插入全局 B 树索引（`TreeFit` 模式）。
+    ///
+    /// 调用方必须已经释放页锁；本方法在链表锁内完成插入。
+    #[cfg(feature = "tree_index")]
+    pub(crate) fn tree_insert_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        span: CellIndex,
+    ) {
+        let _list_guard = self.lock_list_();
+        // SAFETY: 持有链表锁；free_tree_ 只由链表锁保护。
+        let tree = unsafe { &mut *self.free_tree_.get() };
+        tree.insert(
+            TreeKey {
+                span_: span,
+                page_: page.as_ptr() as usize,
+                cell_: header_cell,
+            },
+            (),
+        );
+    }
+
+    /// 从全局 B 树里 best-fit 选块并分配（`TreeFit` 模式）。
+    ///
+    /// 用 `range((min_span, 0, 0)..)` 定位最小的可容纳空闲块，摘除后页锁内 carve，拆分
+    /// 出的剩余块重新入树。`min_span` 是对齐 padding 的安全上界，因此候选块必然能放下。
+    #[cfg(feature = "tree_index")]
+    fn allocate_tree_(&self, layout: Layout) -> Option<NonNull<u8>> {
+        let min_span = (layout.align().div_ceil(PTR) + layout.size().div_ceil(PTR)) as CellIndex;
+        loop {
+            let list_guard = self.lock_list_();
+            // SAFETY: 持有链表锁。
+            let tree = unsafe { &mut *self.free_tree_.get() };
+            let key = tree
+                .range(
+                    TreeKey {
+                        span_: min_span,
+                        page_: 0,
+                        cell_: 0,
+                    }..,
+                )
+                .next()
+                .map(|(key, _)| *key);
+            let Some(key) = key else {
+                drop(list_guard);
+                return None;
+            };
+            tree.remove(key);
+            drop(list_guard);
+
+            // 页锁内 carve。
+            // SAFETY: key.page_ 来自本 allocator 的 Page 地址（树条目在链表锁内维护，
+            // 且空页清理会重建树以清除失效条目）。
+            let page = unsafe { NonNull::new_unchecked(key.page_ as *mut Page) };
+            let page_ref = unsafe { page.as_ref() };
+            let page_guard = page_ref.lock_();
+            // SAFETY: 持有页锁；key.cell_ 是空闲块块头。
+            let outcome = unsafe { page_ref.carve_block_locked_(page, key.cell_, layout) };
+            drop(page_guard);
+
+            let Some((ptr, remainder)) = outcome else {
+                // min_span 是安全下界，理论上不会放不下；防御性重试。
+                core::hint::spin_loop();
+                continue;
+            };
+            if let Some((rem_cell, rem_span)) = remainder {
+                let _list_guard = self.lock_list_();
+                // SAFETY: 持有链表锁。
+                let tree = unsafe { &mut *self.free_tree_.get() };
+                tree.insert(
+                    TreeKey {
+                        span_: rem_span,
+                        page_: key.page_,
+                        cell_: rem_cell,
+                    },
+                    (),
+                );
+            }
+            return Some(ptr);
+        }
+    }
+
+    /// 清空并重建全局 B 树索引：扫描所有页，把 `FREE_BIT` 块重新插入。
+    ///
+    /// 只在整页空掉时调用，用于清除指向已重置/已归还页的失效条目。复杂度 O(总空闲块)。
+    #[cfg(feature = "tree_index")]
+    pub(crate) fn rebuild_tree_(&self) {
+        let _list_guard = self.lock_list_();
+        // SAFETY: 持有链表锁。
+        let tree = unsafe { &mut *self.free_tree_.get() };
+        tree.clear();
+        // SAFETY: 持有链表锁。
+        let inner = unsafe { &*self.inner_.get() };
+        let mut cursor = inner.head_;
+        while let Some(page) = cursor {
+            // SAFETY: 链表锁保证 page 存活。
+            let page_ref = unsafe { page.as_ref() };
+            let page_guard = page_ref.lock_();
+            // SAFETY: 持有页锁。
+            let (base, used) = unsafe { page_ref.chain_bounds_locked_() };
+            let base = base as usize;
+            let end = base.saturating_add(used as usize);
+            let mut cell = base;
+            while cell < end {
+                // SAFETY: cell 落在页内（块链不变量）。
+                let header = Page::header_at_(page, cell as CellIndex);
+                // SAFETY: 同上。
+                let (flags, next) = unsafe { ((*header).order_flags_, (*header).next_free_) };
+                if flags & crate::page_::FREE_BIT != 0 {
+                    tree.insert(
+                        TreeKey {
+                            span_: next.saturating_sub(cell as CellIndex),
+                            page_: page.as_ptr() as usize,
+                            cell_: cell as CellIndex,
+                        },
+                        (),
+                    );
+                }
+                cell = next as usize;
+            }
+            drop(page_guard);
+            // SAFETY: 链表锁保证 links_ 没有并发写。
+            cursor = unsafe { page_ref.next_() };
+        }
+    }
+
     /// 分配主路径。
     pub(crate) fn allocate_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
@@ -347,6 +989,27 @@ impl BumpListCore {
             return self.allocate_big_(layout);
             #[cfg(not(feature = "big_page"))]
             return Err(AllocError);
+        }
+
+        // free-list 优先：复用已归还块；找不到合适块再回退 bump。
+        match self.free_list_.mode_ {
+            FreeListMode::Off => {}
+            FreeListMode::PerPage => {
+                if let Some(ptr) = self.allocate_free_list_(layout) {
+                    return Ok(Self::slice_(ptr, layout.size()));
+                }
+            }
+            FreeListMode::Segregated | FreeListMode::MostFull | FreeListMode::LeastFull => {
+                if let Some(ptr) = self.allocate_indexed_(layout) {
+                    return Ok(Self::slice_(ptr, layout.size()));
+                }
+            }
+            #[cfg(feature = "tree_index")]
+            FreeListMode::Tree => {
+                if let Some(ptr) = self.allocate_tree_(layout) {
+                    return Ok(Self::slice_(ptr, layout.size()));
+                }
+            }
         }
 
         loop {
@@ -374,7 +1037,12 @@ impl BumpListCore {
             // SAFETY: 持有页锁，页不会被摘链释放。
             let page_ref = unsafe { &*page_ptr };
             // SAFETY: 持有页锁。
-            if let Some(ptr) = unsafe { page_ref.try_alloc_locked_(tail_page, layout) } {
+            let ptr = if self.free_list_.mode_.uses_free_chain() {
+                unsafe { page_ref.try_alloc_locked_tracked_(tail_page, layout, true) }
+            } else {
+                unsafe { page_ref.try_alloc_locked_(tail_page, layout) }
+            };
+            if let Some(ptr) = ptr {
                 drop(page_guard);
                 return Ok(Self::slice_(ptr, layout.size()));
             }
@@ -399,6 +1067,15 @@ impl BumpListCore {
             if current_tail != tail {
                 drop(list_guard);
                 continue;
+            }
+            // tail 放不下，但旧页可能还有可用的 bump 空隙；页级索引策略先回填旧页，
+            // 避免为一个更小的请求新开大页。`NoFreeList` / `TreeFit` 保持原路径，
+            // 不引入额外扫描（`NoFreeList` 的 zero-cost 约束）。
+            if self.free_list_.mode_.indexed()
+                && let Option::Some((_, ptr)) = self.scan_bump_page_locked_(layout, tail_page)
+            {
+                drop(list_guard);
+                return Ok(Self::slice_(ptr, layout.size()));
             }
             // SAFETY: 持有链表锁；current_tail 与观察到的 tail 相同。
             let inner = unsafe { &mut *self.inner_.get() };
@@ -578,7 +1255,10 @@ impl BumpListCore {
                 let page_ref = unsafe { page.as_ref() };
                 // SAFETY: 同上。
                 let next = unsafe { page_ref.next_() };
-                (next, page_ref.scan_chain_(page))
+                (
+                    next,
+                    page_ref.scan_chain_with_mode_(page, self.free_list_.mode_),
+                )
             };
             #[cfg(any(test, feature = "std"))]
             {
@@ -707,26 +1387,30 @@ impl BumpListCore {
 /// [`BumpListAlloc::new_in`] 会立即申请第一页，因此构造本身可能失败（页大小不足以
 /// 容纳元数据，或底层分配器申请失败）。
 #[repr(transparent)]
-pub struct BumpListAlloc<A: Allocator + Send = Global> {
+pub struct BumpListAlloc<S: FreeListStrategy = NoFreeList, A: Allocator + Send = Global> {
     /// 第一页：`Page`、`BumpListCore` 与 `MaybeUninit<A>` 都在它里面。
     page_: NonNull<InitPage<A>>,
 
     /// 表示本句柄拥有 `A`（用于 dropck 与方差）；不占空间。
     _owns_a_: PhantomData<A>,
+
+    /// 编译期 free-list 策略标记；不占空间。
+    _strategy_: PhantomData<fn() -> S>,
 }
 
 // SAFETY: `PageList` 与 Page 链表中的 `NonNull` 指针由 list lock 保护；Page 的
 // `state_` 由页锁保护；第一页在构造后地址稳定，移动句柄只移动指针。`A` 的 `Send`
-// 允许整个 allocator（包括最终从第一页移出的 A）转移线程。
-unsafe impl<A: Allocator + Send> Send for BumpListAlloc<A> {}
+// 允许整个 allocator（包括最终从第一页移出的 A）转移线程；`S` 是零大小标记，不承载
+// 状态，也不影响线程安全。
+unsafe impl<S: FreeListStrategy, A: Allocator + Send> Send for BumpListAlloc<S, A> {}
 
 // SAFETY: 共享 `&BumpListAlloc` 时，链表由 list lock 保护，页状态由页锁保护；
 // 所有对底层分配器 `A` 的调用都由 backing lock 串行化，`A: Send` 足以让这把锁把
 // A 的独占访问安全地借给任意线程。Page 的 `links_` / `state_` 使用 `UnsafeCell`，
 // 分别由两把锁保护不相交字段；第一页在句柄共享期间不会移动。
-unsafe impl<A: Allocator + Send> Sync for BumpListAlloc<A> {}
+unsafe impl<S: FreeListStrategy, A: Allocator + Send> Sync for BumpListAlloc<S, A> {}
 
-impl<A: Allocator + Send> Clone for BumpListAlloc<A> {
+impl<S: FreeListStrategy, A: Allocator + Send> Clone for BumpListAlloc<S, A> {
     /// 克隆句柄：增加第一页 Core 中的引用计数，不申请 Page，不复制 `A`。
     ///
     /// # Panics
@@ -738,11 +1422,12 @@ impl<A: Allocator + Send> Clone for BumpListAlloc<A> {
         Self {
             page_: self.page_,
             _owns_a_: PhantomData,
+            _strategy_: PhantomData,
         }
     }
 }
 
-impl<A: Allocator + Send> Drop for BumpListAlloc<A> {
+impl<S: FreeListStrategy, A: Allocator + Send> Drop for BumpListAlloc<S, A> {
     fn drop(&mut self) {
         let last = self.core_().release_ref_();
         if last {
@@ -753,11 +1438,60 @@ impl<A: Allocator + Send> Drop for BumpListAlloc<A> {
     }
 }
 
-impl<A: Allocator + Send> BumpListAlloc<A> {
-    /// 使用指定的底层分配器与页大小创建一个空 allocator。
+impl<S: FreeListStrategy, A: Allocator + Send> BumpListAlloc<S, A> {
+    /// 当前实例的页大小。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P1K)?;
+    /// assert_eq!(bump.page_size(), PageSize::P1K);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn page_size(&self) -> PageSize {
+        self.core_().page_size_()
+    }
+
+    /// 当前实例是否启用了 free-list。
+    ///
+    /// 等于策略类型 `S` 的 [`FreeListStrategy::ENABLED`]。默认 [`NoFreeList`] 返回
+    /// `false`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P1K)?;
+    /// assert!(!bump.free_list_enabled());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub const fn free_list_enabled(&self) -> bool {
+        S::ENABLED
+    }
+
+    /// 第一页的只读视图。
+    fn init_page_(&self) -> &InitPage<A> {
+        // SAFETY: `page_` 由构造器申请，指向一块按 `InitPage<A>` 对齐的独占内存；
+        // 它在 `Drop` 之前一直有效，且 `BumpListAlloc` 只保存这个指针。
+        unsafe { self.page_.as_ref() }
+    }
+
+    /// 非泛型核心的只读视图。
+    pub(crate) fn core_(&self) -> &BumpListCore {
+        &self.init_page_().core_
+    }
+}
+
+impl<A: Allocator + Send> BumpListAlloc<NoFreeList, A> {
+    /// 使用指定的底层分配器与页大小创建 allocator（默认策略：关闭 free-list）。
     ///
     /// 底层分配器 `A` 必须满足 `Send`。构造时会立即申请第一页，并在其中原地初始化
     /// Page 头、Core 与 `alloc`；第一页同时是该 allocator 的第一个可分配页。
+    ///
+    /// 要显式打开 free-list，请使用 [`BumpListAlloc::with_strategy`] 选择策略。
     ///
     /// # Errors
     ///
@@ -776,46 +1510,21 @@ impl<A: Allocator + Send> BumpListAlloc<A> {
     ///
     /// let bump = BumpListAlloc::new_in(Global, PageSize::P2K)?;
     /// assert_eq!(bump.page_size(), PageSize::P2K);
+    /// assert!(!bump.free_list_enabled());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new_in(alloc: A, page_size: PageSize) -> Result<Self, BumpListAllocError> {
-        let page_ = InitPage::new_(alloc, page_size)?;
+        let page_ = InitPage::new_(alloc, page_size, FreeListConfig::of_::<NoFreeList>())?;
         Ok(Self {
             page_,
             _owns_a_: PhantomData,
+            _strategy_: PhantomData,
         })
-    }
-
-    /// 当前实例的页大小。
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use bumplist_alloc::{BumpListAlloc, PageSize};
-    ///
-    /// let bump = BumpListAlloc::new(PageSize::P1K)?;
-    /// assert_eq!(bump.page_size(), PageSize::P1K);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn page_size(&self) -> PageSize {
-        self.core_().page_size_()
-    }
-
-    /// 第一页的只读视图。
-    fn init_page_(&self) -> &InitPage<A> {
-        // SAFETY: `page_` 由 `new_in` 分配，指向一块按 `InitPage<A>` 对齐的独占内存；
-        // 它在 `Drop` 之前一直有效，且 `BumpListAlloc` 只保存这个指针。
-        unsafe { self.page_.as_ref() }
-    }
-
-    /// 非泛型核心的只读视图。
-    pub(crate) fn core_(&self) -> &BumpListCore {
-        &self.init_page_().core_
     }
 }
 
-impl BumpListAlloc<Global> {
-    /// 使用 `Global` 作为底层分配器创建 allocator。
+impl BumpListAlloc<NoFreeList, Global> {
+    /// 使用 `Global` 作为底层分配器创建 allocator（默认策略：关闭 free-list）。
     ///
     /// # Errors
     ///
@@ -828,14 +1537,44 @@ impl BumpListAlloc<Global> {
     ///
     /// let bump = BumpListAlloc::new(PageSize::P1K)?;
     /// assert_eq!(bump.page_size(), PageSize::P1K);
+    /// assert!(!bump.free_list_enabled());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(page_size: PageSize) -> Result<Self, BumpListAllocError> {
         Self::new_in(Global, page_size)
     }
+
+    /// 使用显式指定的 free-list 策略 `S` 创建 allocator。
+    ///
+    /// 底层分配器 `A` 由 `alloc` 参数推断；策略 `S` 通过方法的 turbofish 指定。这是
+    /// 「在构造时通过泛型参数打开 free-list」的入口：`S` 默认策略（关闭）之外的实现会
+    /// 启用对应策略。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, NoFreeList, PageSize};
+    /// use std::alloc::Global;
+    ///
+    /// // 显式选择默认策略（等价于 BumpListAlloc::new / new_in）。
+    /// let bump = BumpListAlloc::with_strategy::<NoFreeList, _>(Global, PageSize::P2K)?;
+    /// assert!(!bump.free_list_enabled());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_strategy<S: FreeListStrategy, A: Allocator + Send>(
+        alloc: A,
+        page_size: PageSize,
+    ) -> Result<BumpListAlloc<S, A>, BumpListAllocError> {
+        let page_ = InitPage::new_(alloc, page_size, FreeListConfig::of_::<S>())?;
+        Ok(BumpListAlloc {
+            page_,
+            _owns_a_: PhantomData,
+            _strategy_: PhantomData,
+        })
+    }
 }
 
-unsafe impl<A: Allocator + Send> Allocator for BumpListAlloc<A> {
+unsafe impl<S: FreeListStrategy, A: Allocator + Send> Allocator for BumpListAlloc<S, A> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.core_().allocate_(layout)
     }
@@ -848,7 +1587,7 @@ unsafe impl<A: Allocator + Send> Allocator for BumpListAlloc<A> {
 
 // SAFETY: `Clone` 只增加共享 Core 的引用计数；clone 与原来的句柄指向同一个 arena，
 // 因此任意 clone 都能释放另一 clone 分配的块。
-unsafe impl<A: Allocator + Send> AllocatorClone for BumpListAlloc<A> {}
+unsafe impl<S: FreeListStrategy, A: Allocator + Send> AllocatorClone for BumpListAlloc<S, A> {}
 
 #[cfg(test)]
 mod tests_ {
@@ -899,7 +1638,7 @@ mod tests_ {
         assert_eq!(count_pages_(&bump), 1usize);
     }
 
-    fn count_pages_(bump: &BumpListAlloc<Global>) -> usize {
+    fn count_pages_(bump: &BumpListAlloc<NoFreeList, Global>) -> usize {
         // SAFETY: 单线程测试，没有并发访问。
         let inner = unsafe { &*bump.core_().inner_.get() };
         let mut cursor = inner.head_;
@@ -912,7 +1651,7 @@ mod tests_ {
         count
     }
 
-    fn count_live_(bump: &BumpListAlloc<Global>) -> u16 {
+    fn count_live_(bump: &BumpListAlloc<NoFreeList, Global>) -> u16 {
         // SAFETY: 单线程测试，没有并发访问。
         let inner = unsafe { &*bump.core_().inner_.get() };
         let mut cursor = inner.head_;
@@ -920,7 +1659,9 @@ mod tests_ {
         while let Some(page) = cursor {
             // SAFETY: 单线程测试，Page 有效。
             let page_ref = unsafe { page.as_ref() };
-            let (live, _freed) = page_ref.scan_chain_(page).expect("链应当有效");
+            let (live, _freed) = page_ref
+                .scan_chain_with_mode_(page, bump.core_().free_list_mode_())
+                .expect("链应当有效");
             total = total.checked_add(live).expect("live 计数不溢出");
             // SAFETY: 单线程测试，链表有效。
             cursor = unsafe { page_ref.next_() };
@@ -1122,13 +1863,13 @@ mod tests_ {
 
     /// 测试目标：`BumpListAlloc` 句柄与一个指针同宽。
     /// Test goal: The `BumpListAlloc` handle is exactly one pointer wide.
-    /// - 手段 / Method: 编译期/运行期比较 `size_of::<BumpListAlloc<Global>>()` 与
+    /// - 手段 / Method: 编译期/运行期比较 `size_of::<BumpListAlloc<NoFreeList, Global>>()` 与
     ///   `size_of::<usize>()`。
     /// - 判定 / Assertion: 两者相等。
     #[test]
     fn allocator_handle_is_one_pointer() {
         assert_eq!(
-            core::mem::size_of::<BumpListAlloc<Global>>(),
+            core::mem::size_of::<BumpListAlloc<NoFreeList, Global>>(),
             core::mem::size_of::<usize>()
         );
     }
@@ -1224,8 +1965,8 @@ mod tests_ {
     #[test]
     fn allocator_is_clone_and_allocator_clone() {
         fn assert_allocator_clone<T: Allocator + AllocatorClone + Clone>() {}
-        assert_allocator_clone::<BumpListAlloc<Global>>();
-        assert_allocator_clone::<&BumpListAlloc<Global>>();
+        assert_allocator_clone::<BumpListAlloc<NoFreeList, Global>>();
+        assert_allocator_clone::<&BumpListAlloc<NoFreeList, Global>>();
     }
 
     /// 测试目标：`BumpListAlloc` 及其共享引用满足 `Send + Sync`。
@@ -1235,7 +1976,7 @@ mod tests_ {
     #[test]
     fn allocator_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<BumpListAlloc<Global>>();
-        assert_send_sync::<&BumpListAlloc<Global>>();
+        assert_send_sync::<BumpListAlloc<NoFreeList, Global>>();
+        assert_send_sync::<&BumpListAlloc<NoFreeList, Global>>();
     }
 }

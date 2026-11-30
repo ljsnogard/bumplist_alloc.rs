@@ -35,7 +35,9 @@ use core::{
 use crate::{
     alloc_::BumpListCore,
     error_::BumpListAllocError,
+    free_list_::FreeListConfig,
     page_::{CellIndex, PTR, Page},
+    page_index_::PageIndex,
     page_size_::PageSize,
 };
 
@@ -81,7 +83,11 @@ impl<A: Allocator + Send> InitPage<A> {
     ///   [`BumpListAllocError::InitPageAllocationFailed`]；
     /// - 页大小本身不受平台支持时返回
     ///   [`BumpListAllocError::UnsupportedPageSize`]。
-    pub(crate) fn new_(alloc: A, page_size: PageSize) -> Result<NonNull<Self>, BumpListAllocError> {
+    pub(crate) fn new_(
+        alloc: A,
+        page_size: PageSize,
+        free_list: FreeListConfig,
+    ) -> Result<NonNull<Self>, BumpListAllocError> {
         let page_bytes = page_size.bytes();
         let page_cells = page_size.cells();
         if !page_size.is_supported() || page_cells < Page::CELLS + 2 {
@@ -96,9 +102,20 @@ impl<A: Allocator + Send> InitPage<A> {
             return Err(BumpListAllocError::PageSizeTooSmallForAllocator { page_size });
         }
 
+        // 页级索引模式在 Page 区之后追加索引扩展区；扩展区不属于可分配 cell。
+        let index_bytes = if free_list.mode_.indexed() {
+            PageIndex::BYTES
+        } else {
+            0
+        };
+        let alloc_bytes = page_bytes
+            .checked_add(index_bytes)
+            .ok_or(BumpListAllocError::PageSizeTooSmallForAllocator { page_size })?;
+
         // 第一页可能比普通页要求更高的对齐（由 `A` 决定），因此布局的 align 取
-        // `InitPage<A>` 的对齐；大小仍严格等于配置的页大小，后续按同一布局归还。
-        let layout = Layout::from_size_align(page_bytes, mem::align_of::<Self>())
+        // `InitPage<A>` 的对齐；大小在索引模式下是 `page_size + PageIndex::BYTES`，
+        // 后续析构按同一布局归还。
+        let layout = Layout::from_size_align(alloc_bytes, mem::align_of::<Self>())
             .map_err(|_| BumpListAllocError::InitPageAllocationFailed { page_size })?;
         let mem = alloc
             .allocate(layout)
@@ -131,7 +148,16 @@ impl<A: Allocator + Send> InitPage<A> {
             let backing_ref: &'static dyn Allocator = mem::transmute(backing_ref);
             let backing = NonNull::from(backing_ref);
 
-            let core = BumpListCore::new_(page_size, page, backing);
+            // 页级索引扩展区在 Page 区之后的 `page_bytes` 偏移处。用完整 backing
+            // 切片（`mem`）计算指针，确保 provenance 覆盖扩展区。
+            let index = if index_bytes != 0 {
+                let index_ptr = mem.cast::<u8>().add(page_bytes).cast::<PageIndex>();
+                index_ptr.write(PageIndex::new_());
+                Option::Some(index_ptr)
+            } else {
+                Option::None
+            };
+            let core = BumpListCore::new_(page_size, page, backing, free_list, index);
             ptr::addr_of_mut!((*base_ptr).core_).write(core);
         }
 
@@ -149,7 +175,7 @@ impl<A: Allocator + Send> InitPage<A> {
         // SAFETY: 由调用方保证 base 独占且仍然有效；整个过程没有并发访问。
         unsafe {
             let core_ptr = ptr::addr_of_mut!((*base_ptr).core_);
-            let page_bytes = (*core_ptr).page_size_().bytes();
+            let alloc_bytes = (*core_ptr).root_alloc_bytes_();
 
             // 1. 用仍然存活、仍在第一页内的 A 归还所有普通页。
             (*core_ptr).free_non_root_pages_(base.cast::<Page>());
@@ -161,8 +187,8 @@ impl<A: Allocator + Send> InitPage<A> {
             let alloc = ptr::read(ptr::addr_of!((*base_ptr).alloc_).cast::<A>());
 
             // 4. A 已在栈上，可以安全地用它归还第一页本身。
-            // SAFETY: page_bytes 与 align_of::<Self>() 与 new_ 中申请第一页的布局完全一致。
-            let layout = Layout::from_size_align_unchecked(page_bytes, mem::align_of::<Self>());
+            // SAFETY: alloc_bytes 与 align_of::<Self>() 与 new_ 中申请第一页的布局完全一致。
+            let layout = Layout::from_size_align_unchecked(alloc_bytes, mem::align_of::<Self>());
             alloc.deallocate(base.cast::<u8>(), layout);
 
             // 5. 最后销毁移出的 A。

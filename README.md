@@ -119,24 +119,38 @@ backing lock 串行化所有对 `A` 的 allocate / deallocate 调用。`CoreStat
 
 每个 Page 有：
 
-- 页首的 Page 头：链表指针、`base_` / `cells_` / `used_` / `returned_` 与 owner
-  指针（最低位兼作页锁）；`Page` / `PageLinks` / `PageState` / `BlockHeader` 都是
-  `#[repr(C)]`，字段按大小手动编排；Page 头在 64 位下 32 字节、32 位下 20 字节；
+- 页首的 Page 头：链表指针（2 个指针）、`PageState`（8 字节）、`PageFreeList`
+  （8 字节）与 owner 指针（最低位兼作页锁）；`Page` / `PageLinks` / `PageState` /
+  `PageFreeList` / `BlockHeader` 都是 `#[repr(C)]`，字段按大小手动编排；Page 头在
+  64 位下 40 字节、32 位下 28 字节；
 - `PageState` 的 4 个 `u16`：`base_` 是首个可分配 cell 的页内绝对下标，`cells_` 是
   从 `base_` 起可分配的 cell 数，`used_` 是相对 `base_` 的 bump 偏移，`returned_`
   是相对 `base_` 的已归还 cell 数；普通页的 `base_` 是 `Page::CELLS`，第一页的
   `base_` 还要越过 Core 与 `A`，因此第一页容量更小；
+- `PageFreeList` 的 4 个 `u16`：`free_head_`（页内空闲链头）、`free_max_`（最大空闲
+  span，供 O(1) 快速拒绝与页级尺寸类索引使用）、`bump_prev_`（最近一次 bump 块头，
+  用于 O(1) 合并前驱）与 `index_slot_`（页级索引槽位，非索引模式为 `NONE`）；
 - 一个内嵌的块链：每个 `BlockHeader` 保存自身 cell 下标（低 15 位）、已释放标记
   （最高位）与本块末尾（下一块头 / bump 末尾）的 cell 下标；有对齐 padding 时，
-  紧邻用户块之前的 cell 是 locator，记录到块头的距离；
+  紧邻用户块之前的 cell 是 locator，记录到块头的距离。64 位平台利用块头的保留 4
+  字节额外保存物理前驱与空闲链前驱，使释放合并与摘链都是 O(1)；32 位平台退化为
+  线性查找；
 - 页锁：owner 指针的最低位，保护本页的 bump 游标、`PageState` 与块链状态；owner
   指向非泛型的 `BumpListCore`，它至少按指针宽度对齐，最低位必然为 0，因此不需要额外
   的锁字段；开启 `big_page` 时次低位另外标记“这是一张大页”。
 
-普通 `deallocate` 只需要页锁。`returned_ == used_` 表示整页已经全部归还；此时通过
-Page 的 owner 指针把清理升级给 `BumpListCore`：清理路径按「链表锁 → 页锁」取锁。
+`NoFreeList` 的 `deallocate` 只需要页锁。启用 free-list 后：`PerPage` 模式仍在页锁内
+完成合并与入链；页级索引模式（`MostFullFirst` / `LeastFullFirst` / `SegregatedFit`）
+需要同时持有链表锁（索引一致性，锁序固定为链表锁 → 页锁）。`returned_ == used_` 表示
+整页已经全部归还；此时通过 Page 的 owner 指针把清理升级给 `BumpListCore`。
 第一页永远保留；普通空页遵循“最多保留一个空页”的策略，root 页为空时会把多余的空页
 归还。`PageList` 不需要 `tail_empty_` 标记，也不需要 `retiring` / drain。
+
+页级索引策略在第一页 backing 的尾部额外申请一段 `PageIndex` 扩展区（约 3 KiB），
+用于「尺寸类 → 页」索引；扩展区不属于可分配 cell，因此不改变任何页的容量，也不计入
+峰值页数。索引槽位耗尽时分配路径回退到线性扫描，正确性不变。tail 页放不下时，这些
+策略还会从 tail 向前回填旧页的 bump 空隙，减少「大请求开新页、小请求无法回填」造成
+的页浪费。
 
 大页是“只放一个块”的专用 Page：`PageState` 为 `base_ = h`、`cells_ = 1`、
 `used_ ∈ {0, 1}`，块头紧贴用户块，因此小块那套 `locate_block_` / `release_locked_`
@@ -170,6 +184,19 @@ cargo test --features std
   单指针、可移动的，并实现引用计数式 `Clone` 与 `AllocatorClone`；
 - `big_page`：开启后支持超过普通页容量的单次分配；大页使用独立的 `BigPageList`，
   释放后立即归还 backing，普通页热路径与空页策略不变。关闭时保持旧行为；
+- `free-list`：通过 `BumpListAlloc` 的**泛型参数**选择策略——`BumpListAlloc<S = NoFreeList, A = Global>`
+  （`S` 在前、`A` 在后，`A` 保持默认 `Global`）。默认 `NoFreeList` 关闭、zero-cost；
+  显式 `BumpListAlloc::with_strategy::<MostFullFirst, _>(alloc, page_size)` 开启后，释放的块
+  进入页内空闲链供复用（含大块拆分与相邻空闲块合并）。内置 `MostFullFirst`（最满页优先）、
+  `SegregatedFit`（页级 `free_max_` 尺寸类 + 按 span 升序的页内空闲链，选页/选块接近
+  O(1)）与
+  `LeastFullFirst`（最空页优先，对照），并可实现 `FreeListStrategy` 自定义策略；
+  `free_list_enabled()` 可查询；`MostFullFirst` / `SegregatedFit` 使用页级尺寸类索引与
+  bump 空隙回填，`LeastFullFirst` 复用同一索引机制（反向选类）；
+- `tree_index`（**实验，可选依赖 `bplus_tree_cmp`**）：在该特性下额外提供 `TreeFit` 策略，
+  用 B 树按空闲块尺寸做 O(log n) best-fit 索引。默认构建**不引入**该依赖，`TreeFit` 也仅在
+  开启该特性时导出；适合空闲块/页很多、在意查找耗时的碎片化场景。多策略对比见
+  [`BENCHMARKS.md`](BENCHMARKS.md)；
 - `denco_arena`：额外实现 `abs_denco::de::TrArena` / `TrArenaBytes`，让
   `MpDecoder::new_in` 可以把字符串 / 字节切片分配进同一个分配器；`TrArena::Ref<T>` 是
   `Box`，析构时运行 `T` 的析构函数并调用 `Page::release_page_` 把块归还到页内；
@@ -197,6 +224,21 @@ python3 ../format_use_imports.py --check src tests
 ```bash
 cargo bench --bench small_alloc
 cargo bench --features big_page --bench small_alloc
+```
+
+free-list 策略的对比基准（`NoFreeList` / `MostFullFirst` / `SegregatedFit` /
+`LeastFullFirst` 的耗时与峰值页数）：
+
+```bash
+cargo bench --bench free_list
+```
+
+多种策略在常见分配器场景（bump / alloc_test / churn / recommend / fragmentation / pinned）
+下的耗时与峰值页数对比（完整结果见 [`BENCHMARKS.md`](BENCHMARKS.md)）：
+
+```bash
+cargo bench --bench strategies
+cargo bench --features tree_index --bench strategies   # 含实验性 TreeFit
 ```
 
 在 Miri 下（含 `-Zmiri-strict-provenance`）：

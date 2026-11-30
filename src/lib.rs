@@ -76,8 +76,10 @@ mod boxed_;
 #[cfg(feature = "denco_arena")]
 mod denco_arena_;
 mod error_;
+mod free_list_;
 mod init_page_;
 mod page_;
+mod page_index_;
 mod page_size_;
 mod state_;
 
@@ -87,6 +89,9 @@ pub use boxed_::Box;
 #[cfg(feature = "denco_arena")]
 pub use denco_arena_::BumpListArenaError;
 pub use error_::BumpListAllocError;
+#[cfg(feature = "tree_index")]
+pub use free_list_::TreeFit;
+pub use free_list_::{FreeListStrategy, LeastFullFirst, MostFullFirst, NoFreeList, SegregatedFit};
 pub use page_size_::{MAX_PAGE_BYTES, MAX_PAGE_CELLS, PageSize};
 
 /// 导出依赖的 crate

@@ -2,7 +2,7 @@
 
 mod common;
 
-use bumplist_alloc::{BumpListAlloc, BumpListAllocError, PageSize};
+use bumplist_alloc::{BumpListAlloc, BumpListAllocError, NoFreeList, PageSize};
 use common::CountingAlloc;
 use std::{
     alloc::{Allocator, Layout},
@@ -10,7 +10,7 @@ use std::{
     vec::Vec,
 };
 
-type TestBump = BumpListAlloc<CountingAlloc>;
+type TestBump = BumpListAlloc<NoFreeList, CountingAlloc>;
 
 /// 测试目标：`Vec` 与 `Box` 可以通过 `&BumpListAlloc` 使用 borrowed allocator，
 /// 并在容器析构后让空页归还给底层分配器。
