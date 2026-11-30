@@ -29,7 +29,7 @@ use core::{
 
 use abs_denco::de::{TrArena, TrArenaBytes};
 
-use crate::{Box, BumpListAlloc};
+use crate::{Box, BumpListAlloc, FreeListStrategy};
 
 /// `TrArena` 分配失败。
 ///
@@ -46,25 +46,26 @@ impl fmt::Display for BumpListArenaError {
 
 impl Error for BumpListArenaError {}
 
-impl<'alloc, A> TrArena<'alloc> for BumpListAlloc<A>
+impl<'alloc, S, A> TrArena<'alloc> for BumpListAlloc<S, A>
 where
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
     type Error = BumpListArenaError;
 
-    type Ref<T: 'alloc> = Box<'alloc, T> where Self: 'alloc;
+    type Ref<T: 'alloc>
+        = Box<'alloc, T>
+    where
+        Self: 'alloc;
 
-    type AllocValueAsync<'a, T> =
-        future::Ready<Result<Box<'alloc, T>, BumpListArenaError>>
+    type AllocValueAsync<'a, T>
+        = future::Ready<Result<Box<'alloc, T>, BumpListArenaError>>
     where
         'alloc: 'a,
         T: 'alloc + 'a,
         Self: 'alloc + 'a;
 
-    fn alloc_value_async<'a, T>(
-        &'alloc self,
-        value: T,
-    ) -> Self::AllocValueAsync<'a, T>
+    fn alloc_value_async<'a, T>(&'alloc self, value: T) -> Self::AllocValueAsync<'a, T>
     where
         'alloc: 'a,
         T: 'alloc + 'a,
@@ -88,20 +89,18 @@ where
     }
 }
 
-impl<'alloc, A> TrArenaBytes<'alloc> for BumpListAlloc<A>
+impl<'alloc, S, A> TrArenaBytes<'alloc> for BumpListAlloc<S, A>
 where
+    S: FreeListStrategy,
     A: Allocator + Send,
 {
-    type AllocBytesAsync<'f> =
-        future::Ready<Result<&'alloc [u8], BumpListArenaError>>
+    type AllocBytesAsync<'f>
+        = future::Ready<Result<&'alloc [u8], BumpListArenaError>>
     where
         'alloc: 'f,
         Self: 'alloc + 'f;
 
-    fn alloc_bytes_async<'f>(
-        &'alloc self,
-        src: &'f [u8],
-    ) -> Self::AllocBytesAsync<'f>
+    fn alloc_bytes_async<'f>(&'alloc self, src: &'f [u8]) -> Self::AllocBytesAsync<'f>
     where
         'alloc: 'f,
         Self: 'alloc + 'f,

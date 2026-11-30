@@ -8,6 +8,8 @@ license = "AGPL-3.0-or-later"
 
 [features]
 default = []
+# 实验：用 bplus_tree_cmp 的 B 树按空闲块尺寸做 O(log n) 索引（`TreeFit` 策略）。
+tree_index = ["dep:bplus_tree_cmp"]
 # 把 `BumpListAlloc` 暴露成 `abs_denco` 的 `TrArena` / `TrArenaBytes`：
 # `MpDecoder::new_in` 因此可以直接把字符串 / 字节切片分配进同一个分配器。
 denco_arena = ["dep:abs_denco"]
@@ -23,7 +25,20 @@ std = []
 name = "small_alloc"
 harness = false
 
+[[bench]]
+name = "free_list"
+harness = false
+
+[[bench]]
+name = "strategies"
+harness = false
+
+[dev-dependencies]
+criterion = "0.5"
+
 [dependencies]
+# 仅在 `tree_index` 特性下启用：用 B 树索引空闲块尺寸（实验）。
+bplus_tree_cmp = { path = "../../bplus_tree_cmp", optional = true }
 # 仅在 `denco_arena` 特性下启用：把本分配器投影成 denco 解码器的 arena。
 abs_denco = { git = "https://gitee.com/lino_snsalias/denco.rs.git", default-features = false, optional = true }
 abs_mm = { git = "https://gitee.com/lino_snsalias/abs_mm.git", branch = "dev/0.3.0" }

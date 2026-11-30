@@ -2,11 +2,11 @@
 
 mod common;
 
-use bumplist_alloc::{BumpListAlloc, PageSize};
+use bumplist_alloc::{BumpListAlloc, NoFreeList, PageSize};
 use common::CountingAlloc;
 use std::{thread, vec::Vec};
 
-type TestBump = BumpListAlloc<CountingAlloc>;
+type TestBump = BumpListAlloc<NoFreeList, CountingAlloc>;
 
 /// 测试目标：多个线程可以同时通过共享的 `&BumpListAlloc` 分配与归还内存；页锁与
 /// 链表锁协作，不产生死锁或丢失 Page。

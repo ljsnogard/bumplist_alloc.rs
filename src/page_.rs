@@ -40,7 +40,7 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering},
 };
 
-use crate::{alloc_::BumpListCore, page_size_::MAX_PAGE_CELLS};
+use crate::{alloc_::BumpListCore, free_list_::FreeListMode, page_size_::MAX_PAGE_CELLS};
 
 pub(crate) type CellIndex = u16;
 
@@ -61,15 +61,29 @@ pub(crate) const LOCATOR_BIT: CellIndex = 1 << 15;
 
 /// 页内块头。
 ///
-/// 字段布局在 64 位平台占 8 字节、32 位平台占 4 字节；`_reserved` 在 64 位平台保留
-/// 4 字节，在 32 位平台长度为 0。块头位于 cell 边界，但只使用开头的两个 `u16`。
+/// 字段布局在 64 位平台占 8 字节、32 位平台占 4 字节；块头位于 cell 边界，但只使用
+/// 开头的两个 `u16`。64 位平台利用剩余 4 字节保存两个辅助字段：
+///
+/// - `prev_cell_`：物理上前一个块头的 cell 下标（`0` 表示没有前驱），用于释放时
+///   O(1) 判断前邻块是否空闲并合并；
+/// - `free_prev_`：本块在页内空闲链中的前驱（仅空闲块有意义），用于 O(1) 摘链。
+///
+/// 32 位平台没有保留字节，空闲链退化为单链表（摘链时线性查找前驱），合并时从前驱
+/// 方向扫描块链定位前一个块；两者都仍是安全、正确的，只是常数更大。
 #[repr(C)]
 pub(crate) struct BlockHeader {
     /// 低 15 位：自身 cell 下标；最高位：已释放标记。
     pub(crate) order_flags_: CellIndex,
     /// 本块末尾（下一块头 / bump 末尾）的页内绝对 cell 下标。
     pub(crate) next_free_: CellIndex,
-    /// 保留字节，当前不读写。
+    /// 物理前驱块头 cell 下标；`0` 表示没有前驱（仅 64 位平台）。
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) prev_cell_: CellIndex,
+    /// 页内空闲链前驱（仅空闲块使用，仅 64 位平台）。
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) free_prev_: CellIndex,
+    /// 32 位平台的保留字节（长度为 0）。
+    #[cfg(not(target_pointer_width = "64"))]
     _reserved_: [u8; PTR - 4],
 }
 
@@ -104,14 +118,42 @@ pub(crate) struct PageState {
     pub(crate) returned_: CellIndex,
 }
 
+/// Page 的 free-list 元数据；由本页的页锁保护。
+///
+/// 四个字段都是 `u16`，正好占一个指针宽度（8 字节），使 Page 头保持指针对齐。
+/// 空闲块链按 span 升序排列（64 位平台），因此：
+///
+/// - `free_head_` 是最小空闲块的块头（页内绝对 cell 下标），`0` 表示空；
+/// - `free_max_` 是最大空闲块 span，供页级尺寸类索引与 O(1)「能否放下」快速拒绝；
+/// - `bump_prev_` 是最近一次 bump 分配的块头 cell，供新块写入物理前驱（O(1) 合并）；
+/// - `index_slot_` 是页级索引槽位号（见 `page_index_`）。
+///
+/// 空闲链的后继指针复用空闲块自身第二个 cell；前驱指针在 64 位平台写进块头的
+/// `free_prev_`，32 位平台退化为单链表。
+#[repr(C)]
+pub(crate) struct PageFreeList {
+    /// 空闲块链头（页内绝对 cell 下标）；`0` 表示空。
+    pub(crate) free_head_: CellIndex,
+    /// 最大空闲块 span（0 表示没有空闲块）。
+    pub(crate) free_max_: CellIndex,
+    /// 最近一次 bump 分配的块头 cell（0 表示还没有 bump 块）。
+    pub(crate) bump_prev_: CellIndex,
+    /// 页级索引槽位号；[`INDEX_NONE`](crate::page_index_::INDEX_NONE) 表示不在索引中。
+    pub(crate) index_slot_: CellIndex,
+}
+
+/// `prev_cell_` 的未知哨兵：bump 分配的块没有立即写入物理前驱，释放时再扫描确定。
+pub(crate) const PREV_UNKNOWN: CellIndex = CellIndex::MAX;
+
 /// Page 头。
 ///
-/// 字段按大小降序手动布置：`links_`（2 个指针）、`state_`（8 字节）、`owner_`
-/// （指向非泛型 [`BumpListCore`] 的 owner 指针，低 1 位兼作页锁；开启 `big_page` 时
-/// 次低位标记大页）。64 位下 32 字节，32 位下 20 字节，分别占 4/5 个 cell。
+/// 字段按大小降序手动布置：`links_`（2 个指针）、`state_`（8 字节）、`free_`
+/// （8 字节）、`owner_`（指向非泛型 [`BumpListCore`] 的 owner 指针，低 1 位兼作页锁；
+/// 开启 `big_page` 时次低位标记大页）。64 位下 40 字节、32 位下 28 字节，分别占 5/7
+/// 个 cell。
 ///
-/// `links_` 由 `BumpListCore` 的链表锁保护，`state_` 由页锁保护。owner 指针指向
-/// 创建本页的 `BumpListCore`；它的最低位一定是 0（Core 至少按指针宽度对齐），因此
+/// `links_` 由 `BumpListCore` 的链表锁保护，`state_` / `free_` 由页锁保护。owner 指针
+/// 指向创建本页的 `BumpListCore`；它的最低位一定是 0（Core 至少按指针宽度对齐），因此
 /// 用最低位作为页锁标记，不额外占一个锁字段。空页需要摘链 / 归还底层分配器时，
 /// `release_page_` 直接调用 `BumpListCore::cleanup_empty_page_`，不需要每个 Page 保存
 /// 函数指针。
@@ -122,6 +164,7 @@ pub(crate) struct PageState {
 pub(crate) struct Page {
     links_: UnsafeCell<PageLinks>,
     state_: UnsafeCell<PageState>,
+    free_: UnsafeCell<PageFreeList>,
     owner_: AtomicPtr<BumpListCore>,
 }
 
@@ -142,10 +185,11 @@ const PAGE_TAG_MASK: usize = LOCK_BIT;
 
 const _: () = assert!(mem::size_of::<PageState>() == 8);
 const _: () = assert!(mem::size_of::<PageLinks>() == 2 * PTR);
+const _: () = assert!(mem::size_of::<PageFreeList>() == PTR);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(mem::size_of::<Page>() == 4 * PTR);
-#[cfg(target_pointer_width = "32")]
 const _: () = assert!(mem::size_of::<Page>() == 5 * PTR);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(mem::size_of::<Page>() == 7 * PTR);
 
 /// 页锁的 RAII guard：最高位之外只用最低位，析构时清掉锁标记。
 #[derive(Debug)]
@@ -170,6 +214,10 @@ impl Drop for PageGuard<'_> {
         }
     }
 }
+
+/// `TreeFit` 的「树外 carve」返回类型：`(用户块首址, 剩余空闲块(块头 cell, span))`。
+#[cfg(feature = "tree_index")]
+pub(crate) type CarveOutcome = Option<(NonNull<u8>, Option<(CellIndex, CellIndex)>)>;
 
 impl Page {
     /// Page 头占用的 cell 数。
@@ -240,6 +288,12 @@ impl Page {
                     cells_: cells as CellIndex,
                     used_: 0,
                     returned_: 0,
+                }),
+                free_: UnsafeCell::new(PageFreeList {
+                    free_head_: 0,
+                    free_max_: 0,
+                    bump_prev_: 0,
+                    index_slot_: crate::page_index_::INDEX_NONE,
                 }),
                 owner_: AtomicPtr::new(owner_ptr),
             });
@@ -356,10 +410,20 @@ impl Page {
         unsafe {
             (*header).order_flags_ = header_cell;
             (*header).next_free_ = header_cell + 1;
+            #[cfg(target_pointer_width = "64")]
+            {
+                (*header).prev_cell_ = 0;
+                (*header).free_prev_ = 0;
+            }
             let state = &mut *self.state_.get();
             debug_assert_eq!(state.base_, header_cell);
             debug_assert_eq!(state.cells_, 1);
             state.used_ = 1;
+            let free = &mut *self.free_.get();
+            free.free_head_ = 0;
+            free.free_max_ = 0;
+            free.bump_prev_ = header_cell;
+            free.index_slot_ = crate::page_index_::INDEX_NONE;
         }
     }
 
@@ -372,6 +436,17 @@ impl Page {
         let base = page.cast::<u8>().as_ptr();
         // SAFETY: 由调用方保证 cell 落在页内；page 指针带整页 provenance。
         unsafe { base.add(cell as usize * PTR).cast::<BlockHeader>() }
+    }
+
+    /// 取得某个页内绝对 cell 下标处的 `CellIndex`（u16）指针。
+    ///
+    /// # Safety
+    ///
+    /// `page` 必须是有效的 Page 首指针；`cell` 必须落在页内。
+    pub(crate) unsafe fn cell_at_(page: NonNull<Page>, cell: CellIndex) -> *mut CellIndex {
+        let base = page.cast::<u8>().as_ptr();
+        // SAFETY: 由调用方保证 cell 落在页内；page 指针带整页 provenance。
+        unsafe { base.add(cell as usize * PTR).cast::<CellIndex>() }
     }
 
     /// 由用户块首址反推所属 Page 与块头 cell 下标。
@@ -414,22 +489,72 @@ impl Page {
 
     /// 获取页锁后尝试在页内分配。
     ///
-    /// 返回用户块首址；空间不足或尺寸为零时返回 [`None`]。
+    /// 返回用户块首址；空间不足或尺寸为零时返回 [`None`]。本入口按 owner 的
+    /// free-list 模式决定是否记录物理前驱；分配热路径应使用
+    /// [`Page::try_alloc_locked_tracked_`] 并传入已知的模式，避免重复读 owner。
+    #[cfg(test)]
     pub(crate) fn try_alloc_(&self, page: NonNull<Page>, layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
+        let track_prev = unsafe { self.owner_ptr_().as_ref() }
+            .free_list_mode_()
+            .uses_free_chain();
         let _guard = self.lock_();
         // SAFETY: 当前线程持有页锁。
-        unsafe { self.try_alloc_locked_(page, layout) }
+        unsafe { self.try_alloc_locked_tracked_(page, layout, track_prev) }
     }
 
-    /// 在已持有页锁的前提下尝试分配。
-    ///
-    /// 块头放在当前 bump 位置；用户数据在块头之后按 `Layout::align()` 对齐，块头与
-    /// 用户数据之间的 padding 属于本块。`next_free` 记录本块末尾（下一块头位置）。
+    /// 获取页锁后尝试在页内分配，并显式指定是否记录物理前驱。
+    pub(crate) fn try_alloc_tracked_(
+        &self,
+        page: NonNull<Page>,
+        layout: Layout,
+        track_prev: bool,
+    ) -> Option<NonNull<u8>> {
+        let _guard = self.lock_();
+        // SAFETY: 当前线程持有页锁。
+        unsafe { self.try_alloc_locked_tracked_(page, layout, track_prev) }
+    }
+
+    /// 在已持有页锁的前提下尝试分配（关闭 / 树索引模式，不记录物理前驱）。
     ///
     /// # Safety
     ///
     /// 调用方必须持有本 Page 的页锁，且 `page` 是有效的 Page 首指针。
     pub(crate) unsafe fn try_alloc_locked_(
+        &self,
+        page: NonNull<Page>,
+        layout: Layout,
+    ) -> Option<NonNull<u8>> {
+        // SAFETY: 由调用方保证页锁与 page 有效性；`TRACK = false` 在编译期消去前驱写入。
+        unsafe { self.try_alloc_locked_impl_::<false>(page, layout) }
+    }
+
+    /// 在已持有页锁的前提下尝试分配，并按 `track_prev` 记录物理前驱。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且 `page` 是有效的 Page 首指针。
+    pub(crate) unsafe fn try_alloc_locked_tracked_(
+        &self,
+        page: NonNull<Page>,
+        layout: Layout,
+        track_prev: bool,
+    ) -> Option<NonNull<u8>> {
+        if track_prev {
+            // SAFETY: 由调用方保证页锁与 page 有效性。
+            unsafe { self.try_alloc_locked_impl_::<true>(page, layout) }
+        } else {
+            // SAFETY: 由调用方保证页锁与 page 有效性。
+            unsafe { self.try_alloc_locked_impl_::<false>(page, layout) }
+        }
+    }
+
+    /// [`Page::try_alloc_locked_`] 的实现；`TRACK` 是编译期常量，关闭路径没有额外写入。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且 `page` 是有效的 Page 首指针。
+    unsafe fn try_alloc_locked_impl_<const TRACK: bool>(
         &self,
         page: NonNull<Page>,
         layout: Layout,
@@ -480,6 +605,18 @@ impl Page {
         unsafe {
             (*header).order_flags_ = header_cell as CellIndex;
             (*header).next_free_ = end_cell as CellIndex;
+            #[cfg(target_pointer_width = "64")]
+            if TRACK {
+                // bump 块在物理上紧接上一个 bump 块，`bump_prev_` 记录其块头。
+                (*header).prev_cell_ = (*self.free_.get()).bump_prev_;
+                (*header).free_prev_ = 0;
+            }
+        }
+        if TRACK {
+            // SAFETY: 持有页锁；free_ 与 state_ 是不同的 UnsafeCell。
+            unsafe {
+                (*self.free_.get()).bump_prev_ = header_cell as CellIndex;
+            }
         }
 
         if user_cell > header_cell + 1 {
@@ -501,20 +638,599 @@ impl Page {
         Some(unsafe { NonNull::new_unchecked(base_ptr.add(user_off)) })
     }
 
+    /// 本页当前的空闲 cell 数（`PageState.returned_`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn returned_locked_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &*self.state_.get() };
+        state.returned_
+    }
+
+    /// 本页最大空闲块 span；没有空闲块时为 0。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn free_max_locked_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证页锁。
+        unsafe { (*self.free_.get()).free_max_ }
+    }
+
+    /// 本页是否有空闲块；`false` 表示满页（不再参与索引与扫描）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn has_free_locked_(&self) -> bool {
+        // SAFETY: 由调用方保证页锁。
+        unsafe { (*self.free_.get()).free_head_ != 0 }
+    }
+
+    /// 本页块链的 `(base_, used_)` 边界（页内绝对 cell 下标）。
+    ///
+    /// 供 `TreeFit` 重建索引时从 `base_` 沿 `next_free_` 走到 `base_ + used_` 扫描块链。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    #[cfg(feature = "tree_index")]
+    pub(crate) unsafe fn chain_bounds_locked_(&self) -> (CellIndex, CellIndex) {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &*self.state_.get() };
+        (state.base_, state.used_)
+    }
+
+    /// 本页空闲链中是否存在能容纳 `layout` 的空闲块。
+    ///
+    /// 由于 `free_max_` 是「单个空闲块最大 span」，而
+    /// [`needed_span_`] 是任何满足 `span >= need` 的块都必然放得下的安全上界，
+    /// 这里可以 O(1) 判断；满页（没有空闲链头）直接拒绝。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn free_list_fits_locked_(&self, layout: Layout) -> bool {
+        // SAFETY: 由调用方保证页锁。
+        let free = unsafe { &*self.free_.get() };
+        free.free_head_ != 0 && free.free_max_ >= needed_span_(layout)
+    }
+
+    /// 在已持有页锁的前提下，从本页空闲链分配一个块（含拆分）。
+    ///
+    /// `sorted_best_fit` 为真时（页级索引模式），空闲链按 span 升序排列，从链头找到
+    /// 第一个能放下的块即为 best-fit；为假时（自定义 `PerPage` 策略）用
+    /// `prefer_block` 遍历整条链选块。
+    ///
+    /// 摘链后若剩余 >= 2 cell，则拆分成新的空闲块按序重新入链；否则把剩余并入新块。
+    /// `returned_` 相应扣减被占用的 cell 数，`free_max_` 由
+    /// [`Page::remove_free_locked_`] / [`Page::insert_free_locked_`] 维护。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且 `page` 是有效的 Page 首指针。
+    pub(crate) unsafe fn try_alloc_free_locked_(
+        &self,
+        page: NonNull<Page>,
+        layout: Layout,
+        prefer_block: fn(u16, u16) -> bool,
+        sorted_best_fit: bool,
+    ) -> Option<NonNull<u8>> {
+        if layout.size() == 0 {
+            return None;
+        }
+        let need = needed_span_(layout);
+        let mut head = unsafe { (*self.free_.get()).free_head_ };
+        // (块头, 块尾, user_off, 新块尾)；几何在扫描时缓存，摘链后不再重新计算，
+        // 避免摘链后因意外布局失败而丢失空闲块。
+        let mut best: Option<(CellIndex, CellIndex, usize, CellIndex)> = None;
+        if sorted_best_fit {
+            // 链按 span 升序：第一个 span >= need 的块即 best-fit。
+            while head != 0 {
+                // SAFETY: head 是页内空闲块块头；持有页锁。
+                let end = unsafe { (*Self::header_at_(page, head)).next_free_ };
+                if end.saturating_sub(head) >= need {
+                    // SAFETY: 纯布局计算，不写内存。
+                    if let Option::Some((user_off, new_end)) =
+                        unsafe { Self::layout_in_block_(page, head, end, layout) }
+                    {
+                        best = Option::Some((head, end, user_off, new_end));
+                        break;
+                    }
+                }
+                // SAFETY: 读空闲链后继。
+                head = unsafe { Self::free_next_locked_(page, head) };
+            }
+        } else {
+            let mut best_span: CellIndex = 0;
+            while head != 0 {
+                // SAFETY: head 是页内空闲块块头；持有页锁。
+                let end = unsafe { (*Self::header_at_(page, head)).next_free_ };
+                let span = end.saturating_sub(head);
+                if span >= need {
+                    // SAFETY: 纯布局计算，不写内存。
+                    if let Option::Some((user_off, new_end)) =
+                        unsafe { Self::layout_in_block_(page, head, end, layout) }
+                    {
+                        let take = match best {
+                            Option::None => true,
+                            Option::Some(_) => prefer_block(span, best_span),
+                        };
+                        if take {
+                            best = Option::Some((head, end, user_off, new_end));
+                            best_span = span;
+                        }
+                    }
+                }
+                // SAFETY: 读空闲链后继。
+                head = unsafe { Self::free_next_locked_(page, head) };
+            }
+        }
+
+        let (best_head, best_end, user_off, new_end) = best?;
+
+        // 从空闲链摘除 best_head（64 位平台 O(1)，32 位平台线性查找前驱）。
+        // SAFETY: best_head 是空闲链上的块头；持有页锁。
+        unsafe { self.remove_free_locked_(page, best_head) };
+
+        #[cfg(target_pointer_width = "64")]
+        let prev_cell = unsafe { (*Self::header_at_(page, best_head)).prev_cell_ };
+        #[cfg(not(target_pointer_width = "64"))]
+        let prev_cell = 0;
+        // SAFETY: 几何已由 layout_in_block_ 校验；持有页锁。
+        unsafe { Self::commit_block_(page, best_head, user_off, new_end, prev_cell) };
+
+        // 更新 returned_（空闲 cell 数）与拆分。
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        let consumed = if best_end.saturating_sub(new_end) >= 2 {
+            // 剩余拆成新空闲块 [new_end, best_end)，按 span 顺序重新入链。
+            // SAFETY: new_end / best_end 落在页内；持有页锁。
+            unsafe {
+                let rem = Self::header_at_(page, new_end);
+                (*rem).order_flags_ = new_end | FREE_BIT;
+                (*rem).next_free_ = best_end;
+                #[cfg(target_pointer_width = "64")]
+                {
+                    (*rem).prev_cell_ = best_head;
+                    (*rem).free_prev_ = 0;
+                }
+            }
+            // SAFETY: new_end / best_end 落在页内且 span >= 2。
+            unsafe { self.insert_free_locked_(page, new_end, best_end - new_end) };
+            new_end.saturating_sub(best_head)
+        } else {
+            // 剩余 < 2 cell，无法构成空闲块：并入新块，把新块末尾扩展到 best_end。
+            // SAFETY: best_head 落在页内；持有页锁。
+            unsafe { (*Self::header_at_(page, best_head)).next_free_ = best_end };
+            best_end.saturating_sub(best_head)
+        };
+        state.returned_ = state.returned_.saturating_sub(consumed);
+        // 若被分配的块原本一直延伸到 bump 高水位，更新“最后一块”的块头：有剩余时是
+        // 剩余块，否则是新分配的活跃块。否则下一次 bump 会写入错误的前驱。
+        if best_end as usize == state.base_ as usize + state.used_ as usize {
+            // SAFETY: 持有页锁。
+            let free = unsafe { &mut *self.free_.get() };
+            free.bump_prev_ = if best_end.saturating_sub(new_end) >= 2 {
+                new_end
+            } else {
+                best_head
+            };
+        }
+
+        let base_ptr = page.cast::<u8>().as_ptr();
+        // SAFETY: user_off 已校验落在页内；从页首偏移保留 provenance。
+        Some(unsafe { NonNull::new_unchecked(base_ptr.add(user_off)) })
+    }
+
+    /// 在已持有页锁的前提下，从指定空闲块（`header_cell`）分配一个块（含拆分）。
+    ///
+    /// 这是 `TreeFit` 策略用的「树外 carve」：调用方已经从全局 B 树里选中了块，这里
+    /// 不再扫描页内空闲链，直接在该块内放置新块；剩余 >= 2 cell 拆成新空闲块（写块头
+    /// 并置 `FREE_BIT`），否则并入新块。返回 `(用户块首址, 剩余空闲块(块头 cell, span))`，
+    /// 剩余为 `None` 表示被并入。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且 `header_cell` 是页内一个仍空闲的块头。
+    #[cfg(feature = "tree_index")]
+    pub(crate) unsafe fn carve_block_locked_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        layout: Layout,
+    ) -> CarveOutcome {
+        if layout.size() == 0 {
+            return None;
+        }
+        // SAFETY: 持有页锁；header_cell 是空闲块块头。
+        let end = unsafe { (*Self::header_at_(page, header_cell)).next_free_ };
+        let span = end.saturating_sub(header_cell);
+        // SAFETY: 纯布局计算。
+        let (user_off, new_end) =
+            unsafe { Self::layout_in_block_(page, header_cell, end, layout) }?;
+        #[cfg(target_pointer_width = "64")]
+        let prev_cell = unsafe { (*Self::header_at_(page, header_cell)).prev_cell_ };
+        #[cfg(not(target_pointer_width = "64"))]
+        let prev_cell = 0;
+        // SAFETY: 几何已校验；持有页锁。
+        unsafe { Self::commit_block_(page, header_cell, user_off, new_end, prev_cell) };
+
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        let remainder = if end.saturating_sub(new_end) >= 2 {
+            // 剩余拆成新空闲块 [new_end, end)，写块头并置 FREE_BIT。
+            // SAFETY: new_end / end 落在页内；持有页锁。
+            unsafe {
+                let rem = Self::header_at_(page, new_end);
+                (*rem).order_flags_ = new_end | FREE_BIT;
+                (*rem).next_free_ = end;
+                #[cfg(target_pointer_width = "64")]
+                {
+                    (*rem).prev_cell_ = header_cell;
+                    (*rem).free_prev_ = 0;
+                }
+            }
+            state.returned_ = state
+                .returned_
+                .saturating_sub(new_end.saturating_sub(header_cell));
+            Some((new_end, end.saturating_sub(new_end)))
+        } else {
+            // 剩余 < 2 cell：并入新块，把新块末尾扩展到 end。
+            // SAFETY: header_cell 落在页内；持有页锁。
+            unsafe { (*Self::header_at_(page, header_cell)).next_free_ = end };
+            state.returned_ = state.returned_.saturating_sub(span);
+            None
+        };
+
+        // 若空闲块延伸到 bump 高水位，更新最后一块的块头（有剩余时是剩余块）。
+        if end as usize == state.base_ as usize + state.used_ as usize {
+            // SAFETY: 持有页锁。
+            let free = unsafe { &mut *self.free_.get() };
+            free.bump_prev_ = if end.saturating_sub(new_end) >= 2 {
+                new_end
+            } else {
+                header_cell
+            };
+        }
+
+        let base_ptr = page.cast::<u8>().as_ptr();
+        // SAFETY: user_off 已校验落在页内；从页首偏移保留 provenance。
+        Some((
+            unsafe { NonNull::new_unchecked(base_ptr.add(user_off)) },
+            remainder,
+        ))
+    }
+
+    /// 读取空闲块在空闲链中的后继（存放在块头后一个 cell）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁；`header_cell` 是页内空闲块块头（span >= 2）。
+    unsafe fn free_next_locked_(page: NonNull<Page>, header_cell: CellIndex) -> CellIndex {
+        // SAFETY: header_cell + 1 落在该空闲块内。
+        unsafe { *Self::cell_at_(page, header_cell + 1) }
+    }
+
+    /// 写入空闲块在空闲链中的后继。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Page::free_next_locked_`]。
+    unsafe fn set_free_next_locked_(page: NonNull<Page>, header_cell: CellIndex, next: CellIndex) {
+        // SAFETY: header_cell + 1 落在该空闲块内。
+        unsafe { (*Self::cell_at_(page, header_cell + 1)) = next };
+    }
+
+    /// 计算在 `[header_cell, limit_cell)` 内放置一个块所需的几何 `(user_off, end_cell)`。
+    ///
+    /// 只做计算与边界检查，不写内存。
+    ///
+    /// # Safety
+    ///
+    /// `page` 是有效的 Page 首指针；`header_cell` / `limit_cell` 都落在页内且
+    /// `header_cell < limit_cell`。
+    pub(crate) unsafe fn layout_in_block_(
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        limit_cell: CellIndex,
+        layout: Layout,
+    ) -> Option<(usize, CellIndex)> {
+        let base_ptr = page.cast::<u8>().as_ptr();
+        let base_addr = base_ptr as usize;
+        let header_start =
+            base_addr.checked_add((header_cell as usize).checked_add(1)?.checked_mul(PTR)?)?;
+        let align = layout.align().max(PTR);
+        let user_addr = align_up_(header_start, align)?;
+        let user_off = user_addr.checked_sub(base_addr)?;
+        if !user_off.is_multiple_of(PTR) {
+            return None;
+        }
+        let user_cell = user_off / PTR;
+        if user_cell < header_cell as usize + 1 {
+            return None;
+        }
+        let data_cells = layout.size().div_ceil(PTR);
+        let end_cell = user_cell.checked_add(data_cells)?;
+        if end_cell > limit_cell as usize || end_cell > MAX_PAGE_CELLS {
+            return None;
+        }
+        Some((user_off, end_cell as CellIndex))
+    }
+
+    /// 把 [`Page::layout_in_block_`] 计算好的几何写入块头（order + next_free + prev）与
+    /// locator。
+    ///
+    /// # Safety
+    ///
+    /// `(header_cell, user_off, end_cell)` 必须来自同一页上成功的
+    /// [`Page::layout_in_block_`]，且调用方持有页锁。
+    pub(crate) unsafe fn commit_block_(
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        user_off: usize,
+        end_cell: CellIndex,
+        prev_cell: CellIndex,
+    ) {
+        let base_ptr = page.cast::<u8>().as_ptr();
+        // SAFETY: 几何已由 layout_in_block_ 校验，header_off 不会溢出。
+        let header_off = (header_cell as usize) * PTR;
+        let header = unsafe { base_ptr.add(header_off).cast::<BlockHeader>() };
+        // SAFETY: header 落在页内；持有页锁。
+        unsafe {
+            (*header).order_flags_ = header_cell;
+            (*header).next_free_ = end_cell;
+            #[cfg(target_pointer_width = "64")]
+            {
+                (*header).prev_cell_ = prev_cell;
+                (*header).free_prev_ = 0;
+            }
+        }
+        let user_cell = user_off / PTR;
+        if user_cell > header_cell as usize + 1 {
+            // 块头与用户块之间有 padding：写 locator，供 deallocate 反推块头。
+            let distance = (user_cell - 1 - header_cell as usize) as CellIndex;
+            debug_assert!(distance < ORDER_MASK);
+            let locator_cell = user_cell - 1;
+            let locator_off = locator_cell * PTR;
+            // SAFETY: locator 落在本块 padding 内；持有页锁。
+            let locator = unsafe { base_ptr.add(locator_off).cast::<CellIndex>() };
+            // SAFETY: 同上。
+            unsafe { locator.write(LOCATOR_BIT | distance) };
+        }
+    }
+
+    /// 读取空闲块的 span。
+    ///
+    /// # Safety
+    ///
+    /// 调用方持有页锁，且 `header_cell` 是页内一个有效块头。
+    unsafe fn free_span_locked_(page: NonNull<Page>, header_cell: CellIndex) -> CellIndex {
+        // SAFETY: header_cell 是页内块头；持有页锁。
+        let end = unsafe { (*Self::header_at_(page, header_cell)).next_free_ };
+        end.saturating_sub(header_cell)
+    }
+
+    /// 把 `[header_cell, header_cell + span)` 插入页内空闲链。
+    ///
+    /// 64 位平台维护按 span 升序的双向链表（`free_prev_` 在块头，后继在块头后一个
+    /// cell），因此摘链 O(1)、best-fit 取链头方向第一个可容纳块；32 位平台退化为
+    /// 链头插入的单链表，`free_max_` 取所有块的最大值。
+    ///
+    /// # Safety
+    ///
+    /// 调用方持有页锁；`header_cell` 是页内空闲块块头，`span >= 2` 且块头/链指针
+    /// 都已写好。
+    unsafe fn insert_free_locked_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        span: CellIndex,
+    ) {
+        debug_assert!(span >= 2, "空闲块至少要有 header + 1 个数据 cell");
+        // SAFETY: 调用方持有页锁；free_ 由页锁保护。
+        let free = unsafe { &mut *self.free_.get() };
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut cur = free.free_head_;
+            let mut prev: CellIndex = 0;
+            while cur != 0 {
+                // SAFETY: cur 是空闲链上的块头。
+                let cur_span = unsafe { Self::free_span_locked_(page, cur) };
+                if cur_span >= span {
+                    break;
+                }
+                prev = cur;
+                // SAFETY: cur 是空闲链上的块头。
+                cur = unsafe { Self::free_next_locked_(page, cur) };
+            }
+            // SAFETY: header_cell 是空闲块块头；链指针写入块内。
+            unsafe {
+                Self::set_free_next_locked_(page, header_cell, cur);
+                (*Self::header_at_(page, header_cell)).free_prev_ = prev;
+                if cur != 0 {
+                    (*Self::header_at_(page, cur)).free_prev_ = header_cell;
+                }
+            }
+            if prev == 0 {
+                free.free_head_ = header_cell;
+            } else {
+                // SAFETY: prev 是空闲链上的前驱。
+                unsafe { Self::set_free_next_locked_(page, prev, header_cell) };
+            }
+            // 链表升序，新块在链尾时 span 才是新的最大值。
+            free.free_max_ = free.free_max_.max(span);
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let old_head = free.free_head_;
+            // SAFETY: 头部插入；后继写在块头后一个 cell。
+            unsafe { Self::set_free_next_locked_(page, header_cell, old_head) };
+            free.free_head_ = header_cell;
+            free.free_max_ = free.free_max_.max(span);
+        }
+    }
+
+    /// 从页内空闲链摘除 `header_cell`。
+    ///
+    /// 64 位平台用块头的 `free_prev_` O(1) 摘链并维护 `free_max_`；32 位平台线性
+    /// 查找前驱，摘到最大块时重新扫描链求最大值。
+    ///
+    /// # Safety
+    ///
+    /// 调用方持有页锁；`header_cell` 必须在空闲链上且 `span >= 2`。
+    unsafe fn remove_free_locked_(&self, page: NonNull<Page>, header_cell: CellIndex) {
+        // SAFETY: 调用方持有页锁；free_ 由页锁保护。
+        let free = unsafe { &mut *self.free_.get() };
+        #[cfg(target_pointer_width = "64")]
+        {
+            // SAFETY: header_cell 是空闲块块头。
+            let (prev, next) = unsafe {
+                (
+                    (*Self::header_at_(page, header_cell)).free_prev_,
+                    Self::free_next_locked_(page, header_cell),
+                )
+            };
+            if prev == 0 {
+                free.free_head_ = next;
+            } else {
+                // SAFETY: prev 是空闲链上的前驱。
+                unsafe { Self::set_free_next_locked_(page, prev, next) };
+            }
+            if next != 0 {
+                // SAFETY: next 是空闲链上的后继。
+                unsafe { (*Self::header_at_(page, next)).free_prev_ = prev };
+            }
+            // 摘除链尾才可能改变最大值；升序链的新链尾是 prev。
+            if next == 0 {
+                free.free_max_ = if prev == 0 {
+                    0
+                } else {
+                    // SAFETY: prev 是新的链尾。
+                    unsafe { Self::free_span_locked_(page, prev) }
+                };
+            }
+            // SAFETY: 清空摘除块的链指针，避免误用。
+            unsafe {
+                (*Self::header_at_(page, header_cell)).free_prev_ = 0;
+                Self::set_free_next_locked_(page, header_cell, 0);
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let mut cur = free.free_head_;
+            let mut prev: CellIndex = 0;
+            while cur != 0 && cur != header_cell {
+                prev = cur;
+                // SAFETY: cur 是空闲链上的块头。
+                cur = unsafe { Self::free_next_locked_(page, cur) };
+            }
+            debug_assert_eq!(cur, header_cell, "free block must be on the page chain");
+            if prev == 0 {
+                // SAFETY: header_cell 是链头。
+                free.free_head_ = unsafe { Self::free_next_locked_(page, header_cell) };
+            } else {
+                // SAFETY: prev 是前驱，header_cell 是后继位置。
+                let next = unsafe { Self::free_next_locked_(page, header_cell) };
+                unsafe { Self::set_free_next_locked_(page, prev, next) };
+            }
+            // SAFETY: 清空摘除块的后继。
+            unsafe { Self::set_free_next_locked_(page, header_cell, 0) };
+            // 单链表没有前驱，重新扫描求最大 span。
+            let mut max_span = 0;
+            let mut cursor = free.free_head_;
+            while cursor != 0 {
+                // SAFETY: cursor 是空闲链上的块头。
+                max_span = max_span.max(unsafe { Self::free_span_locked_(page, cursor) });
+                // SAFETY: cursor 是空闲链上的块头。
+                cursor = unsafe { Self::free_next_locked_(page, cursor) };
+            }
+            free.free_max_ = max_span;
+        }
+    }
+
+    /// 物理前驱块头 cell（仅用于合并）；没有前驱时返回 [`None`]。
+    ///
+    /// 64 位平台直接读块头的 `prev_cell_`；32 位平台没有保留字节，从 `base_` 沿块链
+    /// 扫描到 `header_cell` 的前一个块。
+    ///
+    /// # Safety
+    ///
+    /// 调用方持有页锁；`header_cell` 是页内有效块头。
+    unsafe fn prev_header_locked_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+    ) -> Option<CellIndex> {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: header_cell 是页内有效块头。
+        let known = unsafe { (*Self::header_at_(page, header_cell)).prev_cell_ };
+        #[cfg(not(target_pointer_width = "64"))]
+        let known = PREV_UNKNOWN;
+
+        if known != PREV_UNKNOWN {
+            return if known == 0 { None } else { Some(known) };
+        }
+
+        // 未知前驱（bump 块或 32 位平台）：从 base_ 沿块链扫描到 header_cell。
+        // SAFETY: 持有页锁。
+        let state = unsafe { &*self.state_.get() };
+        let base = state.base_;
+        if header_cell <= base {
+            return None;
+        }
+        let mut cell = base;
+        let mut prev = None;
+        let limit = base.saturating_add(state.used_);
+        while cell < header_cell {
+            // SAFETY: cell 在块链上。
+            let next = unsafe { (*Self::header_at_(page, cell)).next_free_ };
+            if next <= cell || next > limit {
+                return None;
+            }
+            prev = Some(cell);
+            cell = next;
+        }
+        if cell == header_cell { prev } else { None }
+    }
+
     /// 归还一个块；返回该页是否刚刚变为空页。
     ///
     /// 它是关联函数而不是 `&self` 方法：页刚变空时会经 owner 回调把「空页回收」升级给
     /// [`BumpListAlloc`]，清理可能释放 Page 本身。所有 `&Page` 借用都只活在取页锁 /
     /// 读取 owner 的短作用域内，调用清理前已经结束，避免在已释放页上保留引用。
     pub(crate) fn release_page_(page: NonNull<Page>, header_cell: CellIndex) -> bool {
-        let became_empty = {
+        // 先读 owner → Core 的 free-list 开关：决定释放路径是否把块压入空闲链。
+        // SAFETY: `page` 是有效的 Page 首指针；块仍活跃，页不会被释放，owner 指向仍然
+        // 存活的 Core（Page 由它创建且尚未被回收）。
+        let mode = {
+            let page_ref = unsafe { page.as_ref() };
+            // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
+            unsafe { page_ref.owner_ptr_().as_ref() }.free_list_mode_()
+        };
+        if mode.indexed() {
+            // 页级索引模式：索引更新必须与页内元数据变更一起在链表锁内完成。
+            // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
+            let owner = unsafe { page.as_ref() }.owner_ptr_();
+            // SAFETY: owner 仍存活；释放路径内部自行处理锁与空页升级。
+            return unsafe { owner.as_ref().release_indexed_page_(page, header_cell) };
+        }
+
+        let (became_empty, _span) = {
             // SAFETY: `page` 是有效的 Page 首指针；页锁在释放块期间防止并发分配。
             let page_ref = unsafe { page.as_ref() };
             let guard = page_ref.lock_();
-            // SAFETY: 持有页锁，page 有效。
-            let empty = unsafe { page_ref.release_locked_(page, header_cell) };
+            // SAFETY: 持有页锁，page 有效。关闭 / 树模式走不合并的旧快路径，
+            // `PerPage` 走合并 + 空闲链路径。
+            let outcome = if mode.uses_free_chain() {
+                unsafe { page_ref.release_free_list_locked_(page, header_cell, mode) }
+            } else {
+                unsafe { page_ref.release_locked_(page, header_cell, mode) }
+            };
             drop(guard);
-            empty
+            outcome
         };
         if became_empty {
             let owner = {
@@ -525,16 +1241,32 @@ impl Page {
             // SAFETY: owner 仍存活（Page 由它创建且尚未被回收）；这里已没有 `&Page`
             // 借用，清理路径可以重新取页锁、链表锁，必要时释放 Page。
             unsafe { owner.as_ref().cleanup_empty_page_(page) };
+            // 树索引模式：整页空掉会留下指向已重置/已归还页的失效条目，重建索引清除之。
+            #[cfg(feature = "tree_index")]
+            if mode == FreeListMode::Tree {
+                // SAFETY: owner 仍存活。
+                unsafe { owner.as_ref().rebuild_tree_() };
+            }
+        } else {
+            // 树索引模式：把刚释放的块插入全局 B 树（span 已在页锁内读出）。
+            #[cfg(feature = "tree_index")]
+            if mode == FreeListMode::Tree {
+                let owner = {
+                    // SAFETY: page 仍有效（未变空，不会被回收）。
+                    let page_ref = unsafe { page.as_ref() };
+                    page_ref.owner_ptr_()
+                };
+                // SAFETY: owner 仍存活；树插入在链表锁内完成。
+                unsafe { owner.as_ref().tree_insert_(page, header_cell, _span) };
+            }
         }
         became_empty
     }
 
-    /// 在已持有页锁的前提下归还一个块；返回该页是否刚刚变为空页。
+    /// 在已持有页锁的前提下归还一个块（关闭 free-list / 树索引模式的快路径）。
     ///
-    /// `header_cell` 是 BlockHeader 自身的页内绝对 cell 下标。函数会把块头的
-    /// `FREE_BIT` 置真，按 `next_free - header_cell` 把本块占用的 cell 数累加到
-    /// `returned_`；当 `returned_ == used_` 时把 `used_` / `returned_` 归零，使这个
-    /// Page 可以直接复用（不设退休状态）。重复释放或块头不一致时返回 `false`。
+    /// 只置 `FREE_BIT`、累加 `returned_`，不做合并、不碰空闲链；整页空掉时重置
+    /// `used_` / `returned_`。重复释放或块头不一致时返回 `(false, 0)`。
     ///
     /// # Safety
     ///
@@ -543,9 +1275,10 @@ impl Page {
         &self,
         page: NonNull<Page>,
         header_cell: CellIndex,
-    ) -> bool {
+        mode: FreeListMode,
+    ) -> (bool, CellIndex) {
         if header_cell >= MAX_PAGE_CELLS as CellIndex {
-            return false;
+            return (false, 0);
         }
         // SAFETY: 调用方持有页锁。
         let state = unsafe { &mut *self.state_.get() };
@@ -555,22 +1288,22 @@ impl Page {
         // SAFETY: header_cell 已校验小于 MAX_PAGE_CELLS，且调用方持有页锁。
         let flags = unsafe { (*header).order_flags_ };
         if flags & ORDER_MASK != header_cell {
-            return false;
+            return (false, 0);
         }
         if flags & FREE_BIT != 0 {
-            return false;
+            return (false, 0);
         }
         // SAFETY: 同上。
         let next = unsafe { (*header).next_free_ } as usize;
         if (header_cell as usize) < base || next <= header_cell as usize || next > end {
-            return false;
+            return (false, 0);
         }
-        let span = next - header_cell as usize;
-        let Some(returned) = state.returned_.checked_add(span as CellIndex) else {
-            return false;
+        let span = (next - header_cell as usize) as CellIndex;
+        let Some(returned) = state.returned_.checked_add(span) else {
+            return (false, 0);
         };
         if returned > state.used_ {
-            return false;
+            return (false, 0);
         }
 
         // SAFETY: header_cell 落在页内，且持有页锁。
@@ -580,9 +1313,172 @@ impl Page {
             // 整页已全部归还：回到初始 bump 状态，base_ / cells_ 保持不变。
             state.used_ = 0;
             state.returned_ = 0;
-            true
+            // 树索引模式不维护页内空闲链，但清掉可能残留的元数据无害。
+            if mode.uses_free_chain() {
+                // SAFETY: 持有页锁。
+                let free = unsafe { &mut *self.free_.get() };
+                free.free_head_ = 0;
+                free.free_max_ = 0;
+                free.bump_prev_ = 0;
+            }
+            (true, span)
         } else {
-            false
+            (false, span)
+        }
+    }
+
+    /// 在已持有页锁的前提下归还一个块（free-list 模式）。
+    ///
+    /// `header_cell` 是 BlockHeader 自身的页内绝对 cell 下标。函数会把块头的
+    /// `FREE_BIT` 置真，按 `next_free - header_cell` 把本块占用的 cell 数累加到
+    /// `returned_`；同时检查前/后相邻块是否空闲并合并成一个更大的空闲块，再按 span
+    /// 顺序插入页内空闲链。这些操作只改块链与空闲链，不移动用户块头，因此 locator 与
+    /// `scan_chain_` 的不变量保持不变。`returned_ == used_` 时整页重置。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且 `page` 是有效的 Page 首指针。
+    pub(crate) unsafe fn release_free_list_locked_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+        mode: FreeListMode,
+    ) -> (bool, CellIndex) {
+        if header_cell >= MAX_PAGE_CELLS as CellIndex {
+            return (false, 0);
+        }
+        // 只用不可变借用读初始状态，避免在合并辅助函数内再次借用 state_。
+        // SAFETY: 调用方持有页锁。
+        let (base, used, returned_before) = {
+            let state = unsafe { &*self.state_.get() };
+            (state.base_ as usize, state.used_, state.returned_)
+        };
+        let end = base.saturating_add(used as usize);
+        let header = Self::header_at_(page, header_cell);
+        // SAFETY: header_cell 已校验小于 MAX_PAGE_CELLS，且调用方持有页锁。
+        let flags = unsafe { (*header).order_flags_ };
+        if flags & ORDER_MASK != header_cell {
+            return (false, 0);
+        }
+        if flags & FREE_BIT != 0 {
+            return (false, 0);
+        }
+        // SAFETY: 同上。
+        let next = unsafe { (*header).next_free_ } as usize;
+        if (header_cell as usize) < base || next <= header_cell as usize || next > end {
+            return (false, 0);
+        }
+        let span = (next - header_cell as usize) as CellIndex;
+        let Some(returned) = returned_before.checked_add(span) else {
+            return (false, 0);
+        };
+        if returned > used {
+            return (false, 0);
+        }
+
+        // 页级索引与 PerPage 模式：先做相邻空闲块合并，再入链。
+        if mode.uses_free_chain() {
+            let mut start = header_cell;
+            let mut merged_end = next;
+            let used_end = end;
+
+            // 1. 与后继合并：next 位置是下一块头，若已 FREE 则吞并它。
+            if merged_end < used_end {
+                // SAFETY: merged_end 落在页内且是块头。
+                let succ_flags =
+                    unsafe { (*Self::header_at_(page, merged_end as CellIndex)).order_flags_ };
+                if succ_flags & FREE_BIT != 0 && succ_flags & ORDER_MASK == merged_end as CellIndex
+                {
+                    // SAFETY: merged_end 是空闲链上的块头。
+                    let succ_next =
+                        unsafe { (*Self::header_at_(page, merged_end as CellIndex)).next_free_ };
+                    if (succ_next as usize) > merged_end && succ_next as usize <= used_end {
+                        // SAFETY: 持有页锁；succ 在空闲链上。
+                        unsafe { self.remove_free_locked_(page, merged_end as CellIndex) };
+                        merged_end = succ_next as usize;
+                    }
+                }
+            }
+
+            // 2. 与前驱合并：物理前驱若已 FREE 且末尾正好是本块，则吞并本块。
+            // SAFETY: 持有页锁；本块仍是活跃块。
+            if let Some(prev) = unsafe { self.prev_header_locked_(page, header_cell) }
+                && (prev as usize) >= base
+            {
+                // SAFETY: prev 落在页内且是块头。
+                let prev_flags = unsafe { (*Self::header_at_(page, prev)).order_flags_ };
+                if prev_flags & FREE_BIT != 0 && prev_flags & ORDER_MASK == prev {
+                    // SAFETY: prev 是空闲块块头。
+                    let prev_next = unsafe { (*Self::header_at_(page, prev)).next_free_ };
+                    if prev_next as usize == start as usize {
+                        // SAFETY: prev 在空闲链上。
+                        unsafe { self.remove_free_locked_(page, prev) };
+                        start = prev;
+                    }
+                }
+            }
+
+            // 合并改变了物理前驱关系：紧邻合并块之后的下一块（若存在）的 prev 必须
+            // 指向新的合并块头，否则它以后释放时会把内部块误当成前驱。
+            #[cfg(target_pointer_width = "64")]
+            if merged_end < used_end {
+                // SAFETY: merged_end 是页内下一块的块头；持有页锁。
+                unsafe {
+                    (*Self::header_at_(page, merged_end as CellIndex)).prev_cell_ = start;
+                }
+            }
+
+            // 合并后的块可能覆盖整页：整页空掉时不入链，直接重置。
+            // SAFETY: 调用方持有页锁。
+            let state = unsafe { &mut *self.state_.get() };
+            state.returned_ = returned;
+            if returned == state.used_ {
+                state.used_ = 0;
+                state.returned_ = 0;
+                // SAFETY: 持有页锁。
+                let free = unsafe { &mut *self.free_.get() };
+                free.free_head_ = 0;
+                free.free_max_ = 0;
+                free.bump_prev_ = 0;
+                return (true, span);
+            }
+            // 写合并后的块头：start 保持自己的物理前驱；X 的头若变成内部块则不再被扫描。
+            // SAFETY: start / merged_end 落在页内；持有页锁。
+            unsafe {
+                let merged = Self::header_at_(page, start);
+                (*merged).order_flags_ = start | FREE_BIT;
+                (*merged).next_free_ = merged_end as CellIndex;
+            }
+            // 若合并块一直延伸到 bump 高水位，它就是物理上的最后一块；记录其块头，
+            // 下一次 bump 分配写入 prev_cell_ 时才能找到正确的前驱。
+            if merged_end == used_end {
+                // SAFETY: 持有页锁。
+                unsafe { (*self.free_.get()).bump_prev_ = start };
+            }
+            // SAFETY: start 是页内空闲块块头，span >= 2。
+            unsafe { self.insert_free_locked_(page, start, merged_end as CellIndex - start) };
+            return (false, span);
+        }
+
+        // SAFETY: header_cell 落在页内，且持有页锁。
+        unsafe { (*header).order_flags_ = flags | FREE_BIT };
+        // SAFETY: 调用方持有页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        state.returned_ = returned;
+        if returned == state.used_ {
+            // 整页已全部归还：回到初始 bump 状态，base_ / cells_ 保持不变；同时清空空闲链。
+            state.used_ = 0;
+            state.returned_ = 0;
+            if mode.uses_free_chain() {
+                // SAFETY: 持有页锁。
+                let free = unsafe { &mut *self.free_.get() };
+                free.free_head_ = 0;
+                free.free_max_ = 0;
+                free.bump_prev_ = 0;
+            }
+            (true, span)
+        } else {
+            (false, span)
         }
     }
 
@@ -611,6 +1507,108 @@ impl Page {
         state.cells_
     }
 
+    /// 读取本页的页级索引槽位号；不在索引中时返回
+    /// [`INDEX_NONE`](crate::page_index_::INDEX_NONE)。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有链表锁（页级索引由 `BumpListCore` 的链表锁保护）。
+    pub(crate) unsafe fn index_slot_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证链表锁。
+        unsafe { (*self.free_.get()).index_slot_ }
+    }
+
+    /// 写入本页的页级索引槽位号。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Page::index_slot_`]。
+    pub(crate) unsafe fn set_index_slot_(&self, slot: CellIndex) {
+        // SAFETY: 由调用方保证链表锁。
+        unsafe { (*self.free_.get()).index_slot_ = slot };
+    }
+
+    /// 校验页内空闲链与 `free_max_`、物理块链一致（仅测试与 debug 使用）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn scan_free_chain_locked_(
+        &self,
+        page: NonNull<Page>,
+    ) -> Result<(), &'static str> {
+        // SAFETY: 持有页锁。
+        let state = unsafe { &*self.state_.get() };
+        // SAFETY: 持有页锁。
+        let free = unsafe { &*self.free_.get() };
+        let mut counted = 0u16;
+        let mut max_span = 0u16;
+        let mut prev: CellIndex = 0;
+        let mut cursor = free.free_head_;
+        while cursor != 0 {
+            // SAFETY: cursor 是页内块头。
+            let header = unsafe { &*Self::header_at_(page, cursor) };
+            if header.order_flags_ & ORDER_MASK != cursor {
+                return Err("free block order mismatch");
+            }
+            if header.order_flags_ & FREE_BIT == 0 {
+                return Err("free chain points to a live block");
+            }
+            let span = header.next_free_.saturating_sub(cursor);
+            if span < 2 {
+                return Err("free block span too small");
+            }
+            #[cfg(target_pointer_width = "64")]
+            {
+                if header.free_prev_ != prev {
+                    return Err("free block prev link mismatch");
+                }
+            }
+            counted = counted.checked_add(1).ok_or("free count overflow")?;
+            max_span = max_span.max(span);
+            let next = unsafe { Self::free_next_locked_(page, cursor) };
+            #[cfg(target_pointer_width = "64")]
+            {
+                // 升序链：下一个块的 span 不小于当前块。
+                if next != 0 {
+                    let next_span = unsafe { Self::free_span_locked_(page, next) };
+                    if next_span < span {
+                        return Err("free chain is not sorted");
+                    }
+                }
+            }
+            prev = cursor;
+            cursor = next;
+        }
+        if max_span != free.free_max_ {
+            return Err("free_max mismatch");
+        }
+        // 空闲块总数必须等于物理块链中 FREE_BIT 块的数量。
+        let base = state.base_ as usize;
+        let end = base.saturating_add(state.used_ as usize);
+        let mut cell = base;
+        let mut freed = 0u16;
+        while cell < end {
+            // SAFETY: cell 在物理块链上。
+            let header = unsafe { &*Self::header_at_(page, cell as CellIndex) };
+            if header.order_flags_ & FREE_BIT != 0 {
+                freed = freed.checked_add(1).ok_or("freed count overflow")?;
+            }
+            let next = header.next_free_ as usize;
+            if next <= cell {
+                return Err("block chain cycle");
+            }
+            cell = next;
+        }
+        if cell != end {
+            return Err("block chain end mismatch");
+        }
+        if freed != counted {
+            return Err("free chain count differs from physical chain");
+        }
+        Result::Ok(())
+    }
+
     /// 扫描整页块链，返回 `(live, freed)`。
     ///
     /// 从 `base_` 开始，沿每个块头的 `next_free`（本块末尾 / 下一块头）走到
@@ -621,6 +1619,20 @@ impl Page {
     ///
     /// 链损坏、order 不一致、`next_free` 越界或已归还计数不匹配时返回错误描述。
     pub(crate) fn scan_chain_(&self, page: NonNull<Page>) -> Result<(u16, u16), &'static str> {
+        // 默认不校验页内空闲链：调用方（如 Page 单元测试）可能使用 Off 模式。
+        self.scan_chain_with_mode_(page, FreeListMode::Off)
+    }
+
+    /// 与 [`Page::scan_chain_`] 相同，但显式指定 free-list 模式；free-list 模式会额外
+    /// 校验页内空闲链与 `free_max_`。
+    ///
+    /// 显式传模式而不是在函数内读 owner，是为了在 `BumpListCore` 析构（持有 `&mut
+    /// self`）时避免通过 owner 指针重新借用 Core，保持 Stacked Borrows 合法。
+    pub(crate) fn scan_chain_with_mode_(
+        &self,
+        page: NonNull<Page>,
+        mode: FreeListMode,
+    ) -> Result<(u16, u16), &'static str> {
         let _guard = self.lock_();
         // SAFETY: 持有页锁。
         let state = unsafe { &*self.state_.get() };
@@ -683,11 +1695,29 @@ impl Page {
         if freed_cells != state.returned_ as usize {
             return Err("returned count mismatch");
         }
+        // free-list 模式额外校验页内空闲链与物理块链、free_max_ 一致。
+        if mode.uses_free_chain() {
+            // SAFETY: 持有页锁。
+            unsafe { self.scan_free_chain_locked_(page)? };
+        }
         Result::Ok((live, freed))
     }
 }
 
 const _: () = assert!(Page::CELLS <= MAX_PAGE_CELLS);
+
+/// 一个 `layout` 放进空闲块所需的「安全 span 上界」（cell 数）。
+///
+/// 块头占 1 个 cell；用户块起点按 `layout.align()`（至少是 `PTR`）向上取整，最多再
+/// 消耗 `align/PTR - 1` 个 padding cell；最后是数据 cell。因此
+/// `align/PTR + size/PTR` 是任何能放下的块 span 的保守上界：只要空闲块
+/// `span >= needed_span_(layout)`，就一定能放下。
+pub(crate) fn needed_span_(layout: Layout) -> CellIndex {
+    let align_cells = layout.align().max(PTR).div_ceil(PTR);
+    let data_cells = layout.size().div_ceil(PTR);
+    // 极端对齐可能超过 u16；饱和到最大值，使该页永远无法通过快速判断。
+    align_cells.saturating_add(data_cells).min(MAX_PAGE_CELLS) as CellIndex
+}
 
 fn align_up_(addr: usize, align: usize) -> Option<usize> {
     if !align.is_power_of_two() {
@@ -1094,6 +2124,27 @@ mod tests_ {
         let state = unsafe { &*page_ref.state_.get() };
         assert_eq!((state.used_, state.returned_), (0, 0));
         assert!(unsafe { page_ref.empty_locked_() });
+    }
+
+    /// 测试目标：`needed_span_` 是「任何该 span 的块都必然放得下 layout」的安全上界。
+    /// Test goal: `needed_span_` is a safe upper bound such that any block with that span
+    /// can hold the layout.
+    /// - 手段 / Method: 在 4 KiB 页上对 align=64、size=100 的布局计算 `need`，再以
+    ///   `[base, base + need)` 调用 `layout_in_block_`。
+    /// - 判定 / Assertion: 几何计算成功，且算出的用户块末尾不超过 `base + need`。
+    #[test]
+    fn needed_span_is_safe_upper_bound_() {
+        let page = TestPage::new_(4096);
+        let page_ref = page.page_ref_();
+        let layout = Layout::from_size_align(100, 64).expect("布局合法");
+        let need = needed_span_(layout);
+        // SAFETY: 页与 cell 范围由测试页保证。
+        let base = unsafe { (*page_ref.state_.get()).base_ };
+        let end = base.checked_add(need).expect("不溢出");
+        // SAFETY: base 是首个可分配 cell，end 不超过页容量。
+        let geometry = unsafe { Page::layout_in_block_(page.page, base, end, layout) };
+        let (_, end_cell) = geometry.expect("need 上界内应当能放下");
+        assert!(end_cell <= end);
     }
 
     /// 测试目标：BlockHeader 与 Page 头的静态尺寸约定成立。

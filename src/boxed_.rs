@@ -317,9 +317,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// `ptr_` 必须指向一个仍然活跃、非零尺寸的 arena 块。
     unsafe fn locate_page_(&self) -> (NonNull<Page>, CellIndex) {
         // SAFETY: 句柄独占一个活跃块；`T: ?Sized` 时先丢弃元数据，只保留数据地址。
-        unsafe {
-            Page::locate_block_(NonNull::new_unchecked(self.ptr_.as_ptr() as *mut u8))
-        }
+        unsafe { Page::locate_block_(NonNull::new_unchecked(self.ptr_.as_ptr() as *mut u8)) }
     }
 }
 
