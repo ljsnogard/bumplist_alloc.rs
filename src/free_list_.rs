@@ -170,6 +170,7 @@ impl FreeListStrategy for LeastFullFirst {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+// qual:api — public API, callers live outside this crate
 pub struct SegregatedFit;
 
 impl FreeListStrategy for SegregatedFit {
@@ -190,6 +191,7 @@ impl FreeListStrategy for SegregatedFit {
 /// 内存碎片），但整页空掉时通过「重建索引」回收失效条目，代价是偶发的 O(总空闲块)。
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 #[cfg(feature = "tree_index")]
+// qual:api — public API, callers live outside this crate
 pub struct TreeFit;
 
 #[cfg(feature = "tree_index")]

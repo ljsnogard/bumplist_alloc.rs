@@ -96,6 +96,7 @@ where
     }
 
     /// 取回内部的稳定句柄。
+    // qual:api — public API, callers live outside this crate
     pub fn into_inner(self) -> D {
         self.inner_
     }
@@ -178,8 +179,10 @@ mod denco_impls_ {
     //! `denco_arena` 特性下的 arena 转发。
 
     use abs_denco::de::{TrAllocSource, TrArena, TrArenaBytes};
+    use core::{alloc::Allocator, ops::Deref};
 
-    use super::*;
+    use super::BumpListAllocRef;
+    use crate::{BumpListAlloc, FreeListStrategy};
 
     impl<'alloc, D, S, A> TrArena<'alloc> for BumpListAllocRef<D, S, A>
     where

@@ -11,7 +11,32 @@ pub const MAX_PAGE_CELLS: usize = 1 << 15;
 /// 当前平台上单个 Page 允许的最大字节数。
 ///
 /// 等于 [`MAX_PAGE_CELLS`] 乘以指针宽度：64 位平台为 256 KiB，32 位平台为 128 KiB。
+// qual:api — public API, consumers outside this crate
 pub const MAX_PAGE_BYTES: usize = MAX_PAGE_CELLS * mem::size_of::<usize>();
+
+/// 1 KiB 的字节数；其余页大小都由它派生，避免在匹配分支里散落 magic number。
+const KIB: usize = 1024;
+const P2K_BYTES: usize = 2 * KIB;
+const P4K_BYTES: usize = 4 * KIB;
+const P8K_BYTES: usize = 8 * KIB;
+const P16K_BYTES: usize = 16 * KIB;
+const P32K_BYTES: usize = 32 * KIB;
+const P64K_BYTES: usize = 64 * KIB;
+const P128K_BYTES: usize = 128 * KIB;
+const P256K_BYTES: usize = 256 * KIB;
+
+/// 按枚举判别值排列的字节数表；判别值顺序与 `PageSize` 的声明顺序一致。
+const PAGE_BYTES: [usize; 9] = [
+    KIB,
+    P2K_BYTES,
+    P4K_BYTES,
+    P8K_BYTES,
+    P16K_BYTES,
+    P32K_BYTES,
+    P64K_BYTES,
+    P128K_BYTES,
+    P256K_BYTES,
+];
 
 /// 可选的 Page 大小。
 ///
@@ -63,17 +88,7 @@ impl PageSize {
     /// assert_eq!(PageSize::P8K.bytes(), 8192);
     /// ```
     pub const fn bytes(self) -> usize {
-        match self {
-            Self::P1K => 1024,
-            Self::P2K => 2 * 1024,
-            Self::P4K => 4 * 1024,
-            Self::P8K => 8 * 1024,
-            Self::P16K => 16 * 1024,
-            Self::P32K => 32 * 1024,
-            Self::P64K => 64 * 1024,
-            Self::P128K => 128 * 1024,
-            Self::P256K => 256 * 1024,
-        }
+        PAGE_BYTES[self as usize]
     }
 
     /// 返回该页大小对应的页内 cell 数。

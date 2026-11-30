@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=320) reason: "Box 的分配/析构/格式化实现共享同一套指针约定"
 use core::{
     alloc::Layout,
     borrow::{Borrow, BorrowMut},
@@ -59,6 +60,7 @@ use crate::page_::{CellIndex, Page};
 /// let boxed = unsafe { Box::from_raw(raw) };
 /// assert_eq!(*boxed, 7);
 /// ```
+// qual:allow(srp, god_struct) reason: "into_pin 只做类型转换，不必读 ptr_ 字段"
 pub struct Box<'a, T: ?Sized> {
     /// arena 里的值。
     ptr_: NonNull<T>,
@@ -100,6 +102,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// assert_eq!(*boxed, 7);
     /// ```
     #[must_use = "调用 `drop(Box::from_raw(ptr))` 才会析构并归还块"]
+    // qual:api — public API, callers live outside this crate
     pub unsafe fn from_raw(raw: *mut T) -> Self {
         // SAFETY: 由调用方保证 raw 非空。
         let ptr = unsafe { NonNull::new_unchecked(raw) };
@@ -132,6 +135,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// assert_eq!(*boxed, 7);
     /// ```
     #[must_use = "调用 `drop(Box::from_non_null(ptr))` 才会析构并归还块"]
+    // qual:api — public API, callers live outside this crate
     pub unsafe fn from_non_null(ptr: NonNull<T>) -> Self {
         Self {
             ptr_: ptr,
@@ -161,6 +165,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// assert_eq!(*boxed, 7);
     /// ```
     #[must_use = "调用 `Box::from_raw` 或自行释放块，否则块会泄漏"]
+    // qual:api — public API, callers live outside this crate
     pub fn into_raw(self) -> *mut T {
         let ptr = self.ptr_;
         mem::forget(self);
@@ -188,6 +193,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// assert_eq!(*boxed, 7);
     /// ```
     #[must_use = "调用 `Box::from_non_null` 或自行释放块，否则块会泄漏"]
+    // qual:api — public API, callers live outside this crate
     pub fn into_non_null(self) -> NonNull<T> {
         let ptr = self.ptr_;
         mem::forget(self);
@@ -231,6 +237,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// unsafe { *Box::as_mut_ptr(&mut boxed) = 8 };
     /// assert_eq!(*boxed, 8);
     /// ```
+    // qual:api — public API, callers live outside this crate
     pub fn as_mut_ptr(this: &mut Self) -> *mut T {
         this.ptr_.as_ptr()
     }
@@ -253,6 +260,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// unsafe { *ptr.as_ptr() = 9 };
     /// assert_eq!(*boxed, 9);
     /// ```
+    // qual:api — public API, callers live outside this crate
     pub fn as_non_null(this: &mut Self) -> NonNull<T> {
         this.ptr_
     }
@@ -278,6 +286,7 @@ impl<'a, T: ?Sized> Box<'a, T> {
     /// *leaked += 1;
     /// assert_eq!(*leaked, 8);
     /// ```
+    // qual:api — public API, callers live outside this crate
     pub fn leak(self) -> &'a mut T {
         let ptr = self.ptr_;
         mem::forget(self);
@@ -386,6 +395,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Box<'_, T> {
     }
 }
 
+// qual:allow(dry, boilerplate) reason: "零依赖，手写 Display 沿用项目既有惯例"
 impl<T: ?Sized + fmt::Display> fmt::Display for Box<'_, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&**self, formatter)
@@ -601,6 +611,7 @@ impl<'a, T: Clone> Clone for Box<'a, T> {
 
 impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<Box<'a, U>> for Box<'a, T> {}
 
+// qual:allow(dry, boilerplate) reason: "与 std Box 的 From<Box<T>> for Pin<Box<T>> 语义保持一致，且不引入 derive 依赖"
 impl<'a, T: ?Sized> From<Box<'a, T>> for Pin<Box<'a, T>> {
     fn from(boxed: Box<'a, T>) -> Self {
         Box::into_pin(boxed)

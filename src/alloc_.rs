@@ -1,4 +1,5 @@
 //! `BumpListAlloc`：链表锁 + 每页页锁的固定页 bump 分配器。
+// qual:allow(srp, file_length=1150) reason: "BumpListCore 的方法共享私有字段与锁，拆模块会削弱封装"
 
 use alloc::alloc::Global;
 use core::{
@@ -69,6 +70,25 @@ impl PageList {
     }
 }
 
+/// 释放主路径：由用户块首址反查 Page 与块头，把块归还给页。
+///
+/// 不依赖 `BumpListCore` 的字段，因此作为自由函数放在 Core 之外；这样 Core 的
+/// LCOM4 不会被一个“不碰任何字段”的方法拉成两个簇。
+///
+/// # Safety
+///
+/// 必须满足 [`Allocator::deallocate`] 的契约：`ptr` 是通过本 allocator 与 `layout`
+/// 分配的当前块。
+unsafe fn deallocate_(ptr: NonNull<u8>, layout: Layout) {
+    if layout.size() == 0 {
+        return;
+    }
+    // SAFETY: 块仍然活跃；由用户块首址反推 Page 与块头（含对齐 padding 的情况）。
+    let (page, header_cell) = unsafe { Page::locate_block_(ptr) };
+    // `release_page_` 在页变空时会通过 Page 的 owner 指针把回收升级给本分配器。
+    let _ = Page::release_page_(page, header_cell);
+}
+
 /// 与 `A` 无关的分配器核心：页大小、共享状态、页链表与页 backing。
 ///
 /// Core 位于第一页内存中的 [`InitPage<A>`] 里，Page 的 owner 指向它。它与底层分配器
@@ -108,6 +128,7 @@ impl BumpListCore {
     ///
     /// 调用方必须已经写入 `A`，并且 `backing` 指向该 `A`；`root_page` 必须位于
     /// `backing` 所在的第一页起始处。容量校验在 [`InitPage::new_`] 中完成。
+    // qual:allow(complexity, error_handling) reason: "BTree::new 只在 CHUNK_SIZE 小于节点大小时失败，BTree<8> 的默认配置在编译期恒合法"
     pub(crate) fn new_(
         page_size: PageSize,
         root_page: NonNull<Page>,
@@ -225,7 +246,7 @@ impl BumpListCore {
     /// 把新页追加到 `tail` 之后，并更新 `head_` / `tail_`。
     ///
     /// 调用方必须持有链表锁。
-    fn link_after_(&self, inner: &mut PageList, tail: Option<NonNull<Page>>, page: NonNull<Page>) {
+    fn link_after_(inner: &mut PageList, tail: Option<NonNull<Page>>, page: NonNull<Page>) {
         // SAFETY: 调用方持有链表锁；page 是新页，尚未共享。
         let page_ref = unsafe { page.as_ref() };
         unsafe {
@@ -243,7 +264,7 @@ impl BumpListCore {
     /// 把 Page 从链表摘下。
     ///
     /// 调用方必须持有链表锁，且 `page` 必须在链表上。
-    fn unlink_(&self, inner: &mut PageList, page: NonNull<Page>) {
+    fn unlink_(inner: &mut PageList, page: NonNull<Page>) {
         // SAFETY: 调用方持有链表锁；page 在链表上。
         let page_ref = unsafe { page.as_ref() };
         // SAFETY: 链表锁保证 links_ 没有并发写。
@@ -286,7 +307,7 @@ impl BumpListCore {
             self.dealloc_page_(page);
             return Err(AllocError);
         };
-        self.link_after_(inner, tail, page);
+        Self::link_after_(inner, tail, page);
         Ok(ptr)
     }
 
@@ -380,7 +401,7 @@ impl BumpListCore {
         unsafe {
             let big = &mut *self.big_.get();
             let tail = big.tail_;
-            self.link_after_(big, tail, page);
+            Self::link_after_(big, tail, page);
         }
         drop(list_guard);
 
@@ -410,7 +431,7 @@ impl BumpListCore {
                 big.head_ == Some(page) || page_ref.prev_().is_some() || page_ref.next_().is_some(),
                 "the big page must be linked before cleanup"
             );
-            self.unlink_(big, page);
+            Self::unlink_(big, page);
         }
         drop(page_guard);
         drop(list_guard);
@@ -492,32 +513,41 @@ impl BumpListCore {
         let inner = unsafe { &*self.inner_.get() };
         let mut cursor = inner.head_;
         let mut best: Option<(NonNull<Page>, CellIndex)> = None;
-        while let Some(page) = cursor {
-            // SAFETY: 链表锁保证 page 存活。
-            let page_ref = unsafe { page.as_ref() };
-            if let Some(page_guard) = page_ref.try_lock_() {
-                // SAFETY: 持有页锁。
-                let free_cells = unsafe { page_ref.returned_locked_() };
-                // SAFETY: 持有页锁；free_cells > 0 是「有空闲块」的快速路径。
-                let fits = free_cells > 0
-                    // SAFETY: 持有页锁；free_max_ 快速判断能否放下。
-                    && unsafe { page_ref.free_list_fits_locked_(layout) };
-                if fits {
-                    match best {
-                        None => best = Some((page, free_cells)),
-                        Some((_, best_free)) => {
-                            if (self.free_list_.prefer_page_)(free_cells, best_free) {
-                                best = Some((page, free_cells));
-                            }
+        while let Option::Some(page) = cursor {
+            if let Option::Some(free_cells) = Self::fitting_page_key_(page, layout) {
+                match best {
+                    Option::None => best = Option::Some((page, free_cells)),
+                    Option::Some((_, best_free)) => {
+                        if (self.free_list_.prefer_page_)(free_cells, best_free) {
+                            best = Option::Some((page, free_cells));
                         }
                     }
                 }
-                drop(page_guard);
             }
-            // SAFETY: 链表锁保证 links_ 没有并发写。
-            cursor = unsafe { page_ref.next_() };
+            // SAFETY: 链表锁保证 page 存活且 links_ 没有并发写。
+            cursor = unsafe { page.as_ref().next_() };
         }
         best.map(|(page, _)| page)
+    }
+
+    /// 尝试锁住一页并返回其「可容纳 `layout`」的页级 key（空闲 cell 数）；否则 [`None`]。
+    ///
+    /// 拿不到页锁的页直接跳过（正被并发分配 / 释放），不阻塞链表锁。
+    #[inline]
+    fn fitting_page_key_(page: NonNull<Page>, layout: Layout) -> Option<CellIndex> {
+        // SAFETY: 链表锁保证 page 存活。
+        let page_ref = unsafe { page.as_ref() };
+        let page_guard = page_ref.try_lock_()?;
+        // SAFETY: 持有页锁。
+        let free_cells = unsafe { page_ref.returned_locked_() };
+        // SAFETY: 持有页锁；free_max_ 快速判断能否放下。
+        let fits = free_cells > 0 && unsafe { page_ref.free_list_fits_locked_(layout) };
+        drop(page_guard);
+        if fits {
+            Option::Some(free_cells)
+        } else {
+            Option::None
+        }
     }
 
     /// 第一页扩展区里的页级尺寸类索引。
@@ -655,80 +685,112 @@ impl BumpListCore {
 
     /// 在页级索引里找「能容纳 `need` 个 cell 的最优先页」。
     ///
-    /// `MostFull` / `Segregated` 从最小可用类向上找，`LeastFull` 从最大类向下找；
-    /// 同一类内分别取 `returned_` 最小 / 最大的候选页（`Segregated` 取最小，尽量把
-    /// 空闲集中到更满的页）。
+    /// `MostFull` / `Segregated` 从最小可用类向上找，`LeastFull` 从最大类向下找。
     fn find_indexed_page_(&self, need: CellIndex) -> Option<NonNull<Page>> {
+        let start = class_of_(need);
+        if self.free_list_.mode_ == FreeListMode::LeastFull {
+            self.find_class_down_(start, need)
+        } else {
+            self.find_class_up_(start, need)
+        }
+    }
+
+    /// 扫描一个尺寸类，返回该类中「最优且 `free_max_ >= need`」的页。
+    #[inline]
+    fn scan_indexed_class_(&self, class: usize, need: CellIndex) -> Option<NonNull<Page>> {
         let mode = self.free_list_.mode_;
         let index = self.page_index_();
-        let start = class_of_(need);
-
-        let scan_class = |class: usize| -> Option<NonNull<Page>> {
-            let mut best: Option<(NonNull<Page>, CellIndex)> = None;
-            let mut slot = index.class_head_(class);
-            while slot != INDEX_NONE {
-                let next = index.slot_links_(slot).1;
-                let Some(page) = index.slot_page_(slot) else {
-                    break;
+        let mut best: Option<(NonNull<Page>, CellIndex)> = None;
+        let mut slot = index.class_head_(class);
+        while slot != INDEX_NONE {
+            let next = index.slot_links_(slot).1;
+            let Some(page) = index.slot_page_(slot) else {
+                break;
+            };
+            if let Option::Some(key) = self.indexed_page_key_(page, need) {
+                let better = match best {
+                    Option::None => true,
+                    Option::Some((_, best_key)) => match mode {
+                        FreeListMode::LeastFull => key > best_key,
+                        _ => key < best_key,
+                    },
                 };
-                // SAFETY: 链表锁保证 page 存活。
-                let page_ref = unsafe { page.as_ref() };
-                if let Option::Some(guard) = page_ref.try_lock_() {
-                    // SAFETY: 持有页锁。
-                    let has_free = unsafe { page_ref.has_free_locked_() };
-                    // SAFETY: 持有页锁。
-                    let free_max = unsafe { page_ref.free_max_locked_() };
-                    if has_free && free_max >= need {
-                        let key = match mode {
-                            FreeListMode::Segregated => free_max,
-                            _ => unsafe { page_ref.returned_locked_() },
-                        };
-                        let better = match best {
-                            Option::None => true,
-                            Option::Some((_, best_key)) => match mode {
-                                FreeListMode::LeastFull => key > best_key,
-                                _ => key < best_key,
-                            },
-                        };
-                        if better {
-                            best = Option::Some((page, key));
-                        }
-                    }
-                    drop(guard);
-                }
-                slot = next;
-            }
-            best.map(|(page, _)| page)
-        };
-
-        match mode {
-            FreeListMode::LeastFull => {
-                let mut upper = PAGE_CLASSES - 1;
-                loop {
-                    let class = index.prev_class_(upper)?;
-                    if class < start {
-                        return Option::None;
-                    }
-                    if let Option::Some(page) = scan_class(class) {
-                        return Option::Some(page);
-                    }
-                    if class == 0 {
-                        return Option::None;
-                    }
-                    upper = class - 1;
+                if better {
+                    best = Option::Some((page, key));
                 }
             }
-            _ => {
-                let mut class = index.next_class_(start)?;
-                loop {
-                    if let Option::Some(page) = scan_class(class) {
-                        return Option::Some(page);
-                    }
-                    class += 1;
-                    class = index.next_class_(class)?;
-                }
-            }
+            slot = next;
         }
+        best.map(|(page, _)| page)
+    }
+
+    /// 尝试锁住一页并返回其页级索引 key；不满足 `free_max_ >= need` 时返回 [`None`]。
+    #[inline]
+    fn indexed_page_key_(&self, page: NonNull<Page>, need: CellIndex) -> Option<CellIndex> {
+        // SAFETY: 链表锁保证 page 存活。
+        let page_ref = unsafe { page.as_ref() };
+        let page_guard = page_ref.try_lock_()?;
+        // SAFETY: 持有页锁。
+        let has_free = unsafe { page_ref.has_free_locked_() };
+        // SAFETY: 持有页锁。
+        let free_max = unsafe { page_ref.free_max_locked_() };
+        let key = if has_free && free_max >= need {
+            match self.free_list_.mode_ {
+                FreeListMode::Segregated => Option::Some(free_max),
+                _ => Option::Some(unsafe { page_ref.returned_locked_() }),
+            }
+        } else {
+            Option::None
+        };
+        drop(page_guard);
+        key
+    }
+
+    /// 从 `start` 类向上找第一个有可容纳页的类。
+    #[inline]
+    fn find_class_up_(&self, start: usize, need: CellIndex) -> Option<NonNull<Page>> {
+        let mut class = self.page_index_().next_class_(start)?;
+        loop {
+            if let Option::Some(page) = self.scan_indexed_class_(class, need) {
+                return Option::Some(page);
+            }
+            class += 1;
+            class = self.page_index_().next_class_(class)?;
+        }
+    }
+
+    /// 从 `start` 类向下找第一个有可容纳页的类（`LeastFullFirst`）。
+    #[inline]
+    fn find_class_down_(&self, start: usize, need: CellIndex) -> Option<NonNull<Page>> {
+        let mut upper = PAGE_CLASSES - 1;
+        loop {
+            let class = self.page_index_().prev_class_(upper)?;
+            if class < start {
+                return Option::None;
+            }
+            if let Option::Some(page) = self.scan_indexed_class_(class, need) {
+                return Option::Some(page);
+            }
+            if class == 0 {
+                return Option::None;
+            }
+            upper = class - 1;
+        }
+    }
+
+    /// 为索引模式选择候选页；索引槽位耗尽时允许一次线性兜底。
+    ///
+    /// 正常情况下索引为空意味着没有可复用页，直接回退 bump，避免每次新页分配都扫描
+    /// 全部页。
+    #[inline]
+    fn select_indexed_page_(&self, need: CellIndex, layout: Layout) -> Option<NonNull<Page>> {
+        if let Option::Some(page) = self.find_indexed_page_(need) {
+            return Option::Some(page);
+        }
+        if !self.page_index_().overflow_() {
+            return Option::None;
+        }
+        self.scan_best_page_locked_(layout)
     }
 
     /// 页级索引模式的分配入口：选页 → 摘索引 → 页锁内 best-fit 拆分 → 重新入索引。
@@ -739,24 +801,9 @@ impl BumpListCore {
         let need = needed_span_(layout);
         loop {
             let list_guard = self.lock_list_();
-            let page = match self.find_indexed_page_(need) {
-                Option::Some(page) => page,
-                Option::None => {
-                    // 只有在索引槽位曾经耗尽、存在未索引页时才线性兜底；正常情况下
-                    // 索引为空意味着没有可复用页，直接回退 bump，避免每次新页分配都
-                    // 扫描全部页。
-                    if !self.page_index_().overflow_() {
-                        drop(list_guard);
-                        return Option::None;
-                    }
-                    match self.scan_best_page_locked_(layout) {
-                        Option::Some(page) => page,
-                        Option::None => {
-                            drop(list_guard);
-                            return Option::None;
-                        }
-                    }
-                }
+            let Some(page) = self.select_indexed_page_(need, layout) else {
+                drop(list_guard);
+                return Option::None;
             };
             // SAFETY: page 在链表上，链表锁保证其存活。
             let page_ref = unsafe { page.as_ref() };
@@ -835,7 +882,7 @@ impl BumpListCore {
         unsafe { self.index_remove_(page) };
         // SAFETY: 持有页锁；合并/入链/空页重置都在页锁内完成。
         let (became_empty, _span) =
-            unsafe { page_ref.release_free_list_locked_(page, header_cell, mode) };
+            unsafe { page_ref.release_free_list_locked_(page, header_cell) };
         // SAFETY: 持有页锁。
         if !became_empty && unsafe { page_ref.has_free_locked_() } {
             // SAFETY: 持有链表锁与页锁。
@@ -886,16 +933,12 @@ impl BumpListCore {
             let list_guard = self.lock_list_();
             // SAFETY: 持有链表锁。
             let tree = unsafe { &mut *self.free_tree_.get() };
-            let key = tree
-                .range(
-                    TreeKey {
-                        span_: min_span,
-                        page_: 0,
-                        cell_: 0,
-                    }..,
-                )
-                .next()
-                .map(|(key, _)| *key);
+            let probe = TreeKey {
+                span_: min_span,
+                page_: 0,
+                cell_: 0,
+            };
+            let key = tree.range(probe..).next().map(|(key, _)| *key);
             let Some(key) = key else {
                 drop(list_guard);
                 return None;
@@ -922,14 +965,12 @@ impl BumpListCore {
                 let _list_guard = self.lock_list_();
                 // SAFETY: 持有链表锁。
                 let tree = unsafe { &mut *self.free_tree_.get() };
-                tree.insert(
-                    TreeKey {
-                        span_: rem_span,
-                        page_: key.page_,
-                        cell_: rem_cell,
-                    },
-                    (),
-                );
+                let rem_key = TreeKey {
+                    span_: rem_span,
+                    cell_: rem_cell,
+                    ..key
+                };
+                tree.insert(rem_key, ());
             }
             return Some(ptr);
         }
@@ -979,6 +1020,20 @@ impl BumpListCore {
         }
     }
 
+    /// 尝试从 free-list 复用已归还块；没有合适块时返回 [`None`]，由 bump 兜底。
+    #[inline]
+    fn try_allocate_free_list_(&self, layout: Layout) -> Option<NonNull<u8>> {
+        match self.free_list_.mode_ {
+            FreeListMode::Off => Option::None,
+            FreeListMode::PerPage => self.allocate_free_list_(layout),
+            FreeListMode::Segregated | FreeListMode::MostFull | FreeListMode::LeastFull => {
+                self.allocate_indexed_(layout)
+            }
+            #[cfg(feature = "tree_index")]
+            FreeListMode::Tree => self.allocate_tree_(layout),
+        }
+    }
+
     /// 分配主路径。
     pub(crate) fn allocate_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
@@ -990,36 +1045,22 @@ impl BumpListCore {
             #[cfg(not(feature = "big_page"))]
             return Err(AllocError);
         }
-
-        // free-list 优先：复用已归还块；找不到合适块再回退 bump。
-        match self.free_list_.mode_ {
-            FreeListMode::Off => {}
-            FreeListMode::PerPage => {
-                if let Some(ptr) = self.allocate_free_list_(layout) {
-                    return Ok(Self::slice_(ptr, layout.size()));
-                }
-            }
-            FreeListMode::Segregated | FreeListMode::MostFull | FreeListMode::LeastFull => {
-                if let Some(ptr) = self.allocate_indexed_(layout) {
-                    return Ok(Self::slice_(ptr, layout.size()));
-                }
-            }
-            #[cfg(feature = "tree_index")]
-            FreeListMode::Tree => {
-                if let Some(ptr) = self.allocate_tree_(layout) {
-                    return Ok(Self::slice_(ptr, layout.size()));
-                }
-            }
+        if let Option::Some(ptr) = self.try_allocate_free_list_(layout) {
+            return Ok(Self::slice_(ptr, layout.size()));
         }
+        self.allocate_bump_(layout)
+    }
 
+    /// 在 tail 页 bump；tail 放不下时进入「回填旧页 / 开新页」慢路径。
+    fn allocate_bump_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         loop {
             let list_guard = self.lock_list_();
             // SAFETY: 持有链表锁。
             let tail = unsafe { (*self.inner_.get()).tail_ };
-            let Some(tail_page) = tail else {
+            let Option::Some(tail_page) = tail else {
                 // SAFETY: 持有链表锁。
                 let inner = unsafe { &mut *self.inner_.get() };
-                let ptr = self.create_page_and_alloc_locked_(inner, None, layout)?;
+                let ptr = self.create_page_and_alloc_locked_(inner, Option::None, layout)?;
                 drop(list_guard);
                 return Ok(Self::slice_(ptr, layout.size()));
             };
@@ -1027,7 +1068,7 @@ impl BumpListCore {
             // SAFETY: 持有链表锁，tail 是链上的有效 Page。
             let page_ptr = tail_page.as_ptr();
             // SAFETY: 临时借用只用于 try_lock；失败后不保留引用，释放链表锁后重试。
-            let Some(page_guard) = (unsafe { &*page_ptr }).try_lock_() else {
+            let Option::Some(page_guard) = (unsafe { &*page_ptr }).try_lock_() else {
                 drop(list_guard);
                 spin_loop();
                 continue;
@@ -1042,16 +1083,12 @@ impl BumpListCore {
             } else {
                 unsafe { page_ref.try_alloc_locked_(tail_page, layout) }
             };
-            if let Some(ptr) = ptr {
+            if let Option::Some(ptr) = ptr {
                 drop(page_guard);
                 return Ok(Self::slice_(ptr, layout.size()));
             }
             // 空 tail 页放不下时，普通页的同大小新页也不会容纳这个请求；保持空页复用，
-            // 直接返回错误，避免把唯一空 tail 变成非 tail。
-            //
-            // 第一页是例外：它要容纳 InitPage<A>，容量比普通页小。如果请求的
-            // “块头 + 数据 cell”已经超过第一页的 cells_，普通页可能放得下，必须追加
-            // 新页；若只是对齐/地址原因放不下，则仍按普通空 tail 的规则返回错误。
+            // 直接返回错误，避免把唯一空 tail 变成非 tail。第一页容量更小，例外见下。
             let was_empty = unsafe { page_ref.empty_locked_() };
             let root_capacity_limited = tail_page == self.root_page_
                 && (unsafe { page_ref.capacity_locked_() } as usize)
@@ -1060,46 +1097,42 @@ impl BumpListCore {
             if was_empty && !root_capacity_limited {
                 return Err(AllocError);
             }
-
-            let list_guard = self.lock_list_();
-            // SAFETY: 持有链表锁。
-            let current_tail = unsafe { (*self.inner_.get()).tail_ };
-            if current_tail != tail {
-                drop(list_guard);
-                continue;
-            }
-            // tail 放不下，但旧页可能还有可用的 bump 空隙；页级索引策略先回填旧页，
-            // 避免为一个更小的请求新开大页。`NoFreeList` / `TreeFit` 保持原路径，
-            // 不引入额外扫描（`NoFreeList` 的 zero-cost 约束）。
-            if self.free_list_.mode_.indexed()
-                && let Option::Some((_, ptr)) = self.scan_bump_page_locked_(layout, tail_page)
-            {
-                drop(list_guard);
-                return Ok(Self::slice_(ptr, layout.size()));
-            }
-            // SAFETY: 持有链表锁；current_tail 与观察到的 tail 相同。
-            let inner = unsafe { &mut *self.inner_.get() };
-            let ptr = self.create_page_and_alloc_locked_(inner, tail, layout)?;
-            drop(list_guard);
-            return Ok(Self::slice_(ptr, layout.size()));
+            return match self.allocate_after_full_tail_(layout, tail_page)? {
+                Option::Some(ptr) => Ok(Self::slice_(ptr, layout.size())),
+                Option::None => continue,
+            };
         }
     }
 
-    /// 释放主路径。
-    ///
-    /// # Safety
-    ///
-    /// 必须满足 [`Allocator::deallocate`] 的契约：`ptr` 是通过本 allocator 与 `layout`
-    /// 分配的当前块。
-    unsafe fn deallocate_(&self, ptr: NonNull<u8>, layout: Layout) {
-        if layout.size() == 0 {
-            return;
+    /// tail 页放不下时的慢路径：确认 tail 未变，优先回填旧页 bump 空隙，否则开新页。
+    fn allocate_after_full_tail_(
+        &self,
+        layout: Layout,
+        tail_page: NonNull<Page>,
+    ) -> Result<Option<NonNull<u8>>, AllocError> {
+        let list_guard = self.lock_list_();
+        // SAFETY: 持有链表锁。
+        let current_tail = unsafe { (*self.inner_.get()).tail_ };
+        if current_tail != Option::Some(tail_page) {
+            // tail 已被其它线程替换：回到上层重新读取 tail，避免在陈旧页上死循环。
+            drop(list_guard);
+            spin_loop();
+            return Ok(Option::None);
         }
-
-        // SAFETY: 块仍然活跃；由用户块首址反推 Page 与块头（含对齐 padding 的情况）。
-        let (page, header_cell) = unsafe { Page::locate_block_(ptr) };
-        // `release_page_` 在页变空时会通过 Page 的 owner 指针把回收升级给本分配器。
-        let _ = Page::release_page_(page, header_cell);
+        // tail 放不下，但旧页可能还有可用的 bump 空隙；页级索引策略先回填旧页，
+        // 避免为一个更小的请求新开大页。`NoFreeList` / `TreeFit` 保持原路径，
+        // 不引入额外扫描（`NoFreeList` 的 zero-cost 约束）。
+        if self.free_list_.mode_.indexed()
+            && let Option::Some((_, ptr)) = self.scan_bump_page_locked_(layout, tail_page)
+        {
+            drop(list_guard);
+            return Ok(Option::Some(ptr));
+        }
+        // SAFETY: 持有链表锁；current_tail 与观察到的 tail 相同。
+        let inner = unsafe { &mut *self.inner_.get() };
+        let ptr = self.create_page_and_alloc_locked_(inner, Option::Some(tail_page), layout)?;
+        drop(list_guard);
+        Ok(Option::Some(ptr))
     }
 
     /// 回收一个刚变空的 Page。
@@ -1135,52 +1168,65 @@ impl BumpListCore {
             drop(list_guard);
             return;
         }
-
         // SAFETY: 持有链表锁。
         let inner = unsafe { &mut *self.inner_.get() };
-
-        if page == self.root_page_ {
-            // root 必须保留。如果当前 tail 是另一个空页，先把它摘掉，再让 root 成为
-            // tail；否则直接追加到 tail。
-            let to_dealloc = if inner.tail_ == Some(page) {
-                Option::None
-            } else {
-                let mut to_dealloc = Option::None;
-                if let Some(tail) = inner.tail_ {
-                    // SAFETY: tail 仍在链表上，链表锁保证其存活。
-                    let tail_ref = unsafe { tail.as_ref() };
-                    let tail_guard = tail_ref.lock_();
-                    // SAFETY: 持有 tail 的页锁。
-                    let tail_empty = unsafe { tail_ref.empty_locked_() };
-                    drop(tail_guard);
-                    if tail_empty {
-                        self.unlink_(inner, tail);
-                        to_dealloc = Option::Some(tail);
-                    }
-                }
-                self.unlink_(inner, page);
-                self.link_after_(inner, inner.tail_, page);
-                to_dealloc
-            };
-            drop(page_guard);
-            drop(list_guard);
-            if let Option::Some(tail) = to_dealloc {
-                self.dealloc_page_(tail);
-            }
-            return;
+        let to_dealloc = if page == self.root_page_ {
+            Self::cleanup_empty_root_locked_(inner, page)
+        } else {
+            self.cleanup_empty_regular_locked_(inner, page, page_ref)
+        };
+        drop(page_guard);
+        drop(list_guard);
+        if let Option::Some(page) = to_dealloc {
+            self.dealloc_page_(page);
         }
+    }
 
+    /// 空 root 页的处理：保留 root，必要时把旧的空 tail 摘链归还，并把 root 挪到 tail。
+    ///
+    /// 调用方持有链表锁与 root 页锁；返回需要归还的旧 tail（若存在）。
+    fn cleanup_empty_root_locked_(
+        inner: &mut PageList,
+        page: NonNull<Page>,
+    ) -> Option<NonNull<Page>> {
+        if inner.tail_ == Option::Some(page) {
+            return Option::None;
+        }
+        let mut to_dealloc = Option::None;
+        if let Option::Some(tail) = inner.tail_ {
+            // SAFETY: tail 仍在链表上，链表锁保证其存活。
+            let tail_ref = unsafe { tail.as_ref() };
+            let tail_guard = tail_ref.lock_();
+            // SAFETY: 持有 tail 的页锁。
+            let tail_empty = unsafe { tail_ref.empty_locked_() };
+            drop(tail_guard);
+            if tail_empty {
+                Self::unlink_(inner, tail);
+                to_dealloc = Option::Some(tail);
+            }
+        }
+        Self::unlink_(inner, page);
+        Self::link_after_(inner, inner.tail_, page);
+        to_dealloc
+    }
+
+    /// 空普通页的处理：root 已空时归还；否则保留一个空 tail。
+    ///
+    /// 调用方持有链表锁与 `page` 页锁；返回需要归还的页（若存在）。
+    fn cleanup_empty_regular_locked_(
+        &self,
+        inner: &mut PageList,
+        page: NonNull<Page>,
+        page_ref: &Page,
+    ) -> Option<NonNull<Page>> {
         // SAFETY: 链表锁保证 links_ 没有并发写。
-        let linked = inner.head_ == Some(page)
+        let linked = inner.head_ == Option::Some(page)
             || unsafe { page_ref.prev_() }.is_some()
             || unsafe { page_ref.next_() }.is_some();
         if !linked {
             // 不在本 allocator 链表上的 Page（测试辅助构造）不参与空页回收。
-            drop(page_guard);
-            drop(list_guard);
-            return;
+            return Option::None;
         }
-
         // root 页已经为空时不能再留下第二个空页；直接归还这个普通页。
         let root_empty = {
             // SAFETY: root_page_ 始终在链表中，链表锁保证其存活。
@@ -1192,24 +1238,17 @@ impl BumpListCore {
             empty
         };
         if root_empty {
-            self.unlink_(inner, page);
-            drop(page_guard);
-            drop(list_guard);
-            self.dealloc_page_(page);
-            return;
+            Self::unlink_(inner, page);
+            return Option::Some(page);
         }
-
-        if inner.tail_ == Some(page) {
+        if inner.tail_ == Option::Some(page) {
             // 已经是 tail 空页：保留并复用，不归还。
-            drop(page_guard);
-            drop(list_guard);
-            return;
+            return Option::None;
         }
-
-        self.unlink_(inner, page);
+        Self::unlink_(inner, page);
         // 检查原 tail 是否为空。链表锁保证 tail 不会被摘链/释放，页锁保证状态稳定。
         let tail_is_empty = match inner.tail_ {
-            Some(tail) => {
+            Option::Some(tail) => {
                 // SAFETY: tail 仍在链表上，链表锁保证其存活。
                 let tail_ref = unsafe { tail.as_ref() };
                 let tail_guard = tail_ref.lock_();
@@ -1218,19 +1257,15 @@ impl BumpListCore {
                 drop(tail_guard);
                 empty
             }
-            None => false,
+            Option::None => false,
         };
         if tail_is_empty {
             // 已经有一个空 tail 页；这个额外的空页归还。
-            drop(page_guard);
-            drop(list_guard);
-            self.dealloc_page_(page);
+            Option::Some(page)
         } else {
             // 还没有空页：把这个空页挪到 tail 保留复用，避免归还唯一空页。
-            let old_tail = inner.tail_;
-            self.link_after_(inner, old_tail, page);
-            drop(page_guard);
-            drop(list_guard);
+            Self::link_after_(inner, inner.tail_, page);
+            Option::None
         }
     }
 
@@ -1246,8 +1281,25 @@ impl BumpListCore {
             inner.tail_ = Option::None;
             head
         };
+        self.dealloc_normal_pages_(head, root);
+
+        #[cfg(feature = "big_page")]
+        self.dealloc_big_pages_();
+
+        // root 的 links 还指向已经归还的页；清空它们，避免留下悬垂指针。
+        // SAFETY: root 仍然有效，独占析构期间没有并发访问。
+        let root_ref = unsafe { root.as_ref() };
+        // SAFETY: 独占析构期间，links_ 没有并发写。
+        unsafe {
+            root_ref.set_prev_(Option::None);
+            root_ref.set_next_(Option::None);
+        }
+    }
+
+    /// 析构时逐个归还普通页链表（保留 root）。
+    fn dealloc_normal_pages_(&mut self, head: Option<NonNull<Page>>, root: NonNull<Page>) {
         let mut cursor = head;
-        while let Some(page) = cursor {
+        while let Option::Some(page) = cursor {
             // 先把 `next` 与扫描结果取出来，随后释放 `page.as_ref()` 的借用，
             // 最后才可能归还 page 本身。
             let (next, scan) = {
@@ -1260,69 +1312,53 @@ impl BumpListCore {
                     page_ref.scan_chain_with_mode_(page, self.free_list_.mode_),
                 )
             };
-            #[cfg(any(test, feature = "std"))]
-            {
-                match scan {
-                    Ok((live, _freed)) if live > 0 => Self::warn_live_blocks_(live),
-                    Ok(_) => {}
-                    Err(reason) => Self::warn_chain_corrupt_(reason),
-                }
-            }
-            #[cfg(not(any(test, feature = "std")))]
-            {
-                let _ = scan;
-            }
-
+            Self::report_scan_(scan);
             if page != root {
                 self.dealloc_page_(page);
             }
             cursor = next;
         }
+    }
 
-        // 大页在独立链表里，与 root 无关；析构时逐个归还它们自己的 backing 布局。
-        #[cfg(feature = "big_page")]
-        {
-            let head = {
-                let big = self.big_.get_mut();
-                let head = big.head_.take();
-                big.tail_ = Option::None;
-                head
+    /// 析构时逐个归还大页链表；大页不参与普通页的空页缓存。
+    #[cfg(feature = "big_page")]
+    fn dealloc_big_pages_(&mut self) {
+        let head = {
+            let big = self.big_.get_mut();
+            let head = big.head_.take();
+            big.tail_ = Option::None;
+            head
+        };
+        let mut cursor = head;
+        while let Option::Some(page) = cursor {
+            // 先取出 next 与扫描结果，再释放 page.as_ref() 的借用，最后才归还 page。
+            let (next, scan) = {
+                // SAFETY: 大页在 big_ 链表上且尚未归还；独占析构期间没有并发访问。
+                let page_ref = unsafe { page.as_ref() };
+                // SAFETY: 同上。
+                let next = unsafe { page_ref.next_() };
+                (
+                    next,
+                    page_ref.scan_chain_with_mode_(page, FreeListMode::Off),
+                )
             };
-            let mut cursor = head;
-            while let Some(page) = cursor {
-                // 先取出 next 与扫描结果，再释放 page.as_ref() 的借用，最后才归还 page。
-                let (next, scan) = {
-                    // SAFETY: 大页在 big_ 链表上且尚未归还；独占析构期间没有并发访问。
-                    let page_ref = unsafe { page.as_ref() };
-                    // SAFETY: 同上。
-                    let next = unsafe { page_ref.next_() };
-                    (next, page_ref.scan_chain_(page))
-                };
-                #[cfg(any(test, feature = "std"))]
-                {
-                    match scan {
-                        Ok((live, _freed)) if live > 0 => Self::warn_live_blocks_(live),
-                        Ok(_) => {}
-                        Err(reason) => Self::warn_chain_corrupt_(reason),
-                    }
-                }
-                #[cfg(not(any(test, feature = "std")))]
-                {
-                    let _ = scan;
-                }
-
-                self.dealloc_big_page_(page);
-                cursor = next;
-            }
+            Self::report_scan_(scan);
+            self.dealloc_big_page_(page);
+            cursor = next;
         }
+    }
 
-        // root 的 links 还指向已经归还的页；清空它们，避免留下悬垂指针。
-        // SAFETY: root 仍然有效，独占析构期间没有并发访问。
-        let root_ref = unsafe { root.as_ref() };
-        // SAFETY: 独占析构期间，links_ 没有并发写。
-        unsafe {
-            root_ref.set_prev_(Option::None);
-            root_ref.set_next_(Option::None);
+    /// 按配置报告一次块链扫描结果：测试 / std 下打印未释放块或损坏原因，否则丢弃。
+    fn report_scan_(scan: Result<(u16, u16), &'static str>) {
+        #[cfg(any(test, feature = "std"))]
+        match scan {
+            Result::Ok((live, _freed)) if live > 0 => Self::warn_live_blocks_(live),
+            Result::Ok(_) => {}
+            Result::Err(reason) => Self::warn_chain_corrupt_(reason),
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            let _ = scan;
         }
     }
 
@@ -1387,6 +1423,7 @@ impl BumpListCore {
 /// [`BumpListAlloc::new_in`] 会立即申请第一页，因此构造本身可能失败（页大小不足以
 /// 容纳元数据，或底层分配器申请失败）。
 #[repr(transparent)]
+// qual:allow(srp, god_struct) reason: "free_list_enabled 是编译期查询，不与实例字段聚类"
 pub struct BumpListAlloc<S: FreeListStrategy = NoFreeList, A: Allocator + Send = Global> {
     /// 第一页：`Page`、`BumpListCore` 与 `MaybeUninit<A>` 都在它里面。
     page_: NonNull<InitPage<A>>,
@@ -1468,6 +1505,8 @@ impl<S: FreeListStrategy, A: Allocator + Send> BumpListAlloc<S, A> {
     /// assert!(!bump.free_list_enabled());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    // qual:api — public API, callers live outside this crate
+    // qual:allow(srp, slm) reason: "public const API 保留 &self，便于与其它方法保持一致的调用形式"
     pub const fn free_list_enabled(&self) -> bool {
         S::ENABLED
     }
@@ -1561,6 +1600,7 @@ impl BumpListAlloc<NoFreeList, Global> {
     /// assert!(!bump.free_list_enabled());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    // qual:api — public API, callers live outside this crate
     pub fn with_strategy<S: FreeListStrategy, A: Allocator + Send>(
         alloc: A,
         page_size: PageSize,
@@ -1581,7 +1621,7 @@ unsafe impl<S: FreeListStrategy, A: Allocator + Send> Allocator for BumpListAllo
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: 由 Allocator::deallocate 的调用方保证契约。
-        unsafe { self.core_().deallocate_(ptr, layout) };
+        unsafe { deallocate_(ptr, layout) };
     }
 }
 
@@ -1699,7 +1739,7 @@ mod tests_ {
         assert_eq!(page_of_block_(ptr), head);
 
         // SAFETY: 指针来自同一 allocator 与 layout。
-        unsafe { bump.core_().deallocate_(ptr, layout) };
+        unsafe { deallocate_(ptr, layout) };
         // 唯一空 Page 被保留为 tail，不归还；它应该可以直接复用。
         assert_eq!(count_pages_(&bump), 1);
         assert_eq!(count_live_(&bump), 0);
@@ -1710,7 +1750,7 @@ mod tests_ {
         assert_eq!(page_of_block_(block_ptr_(block_again)), head);
 
         // SAFETY: 指针来自同一 allocator 与 layout。
-        unsafe { bump.core_().deallocate_(block_ptr_(block_again), layout) };
+        unsafe { deallocate_(block_ptr_(block_again), layout) };
         assert_eq!(count_pages_(&bump), 1);
         assert_eq!(count_live_(&bump), 0);
     }
@@ -1735,13 +1775,13 @@ mod tests_ {
 
         for index in (0..12).step_by(2) {
             // SAFETY: 指针来自同一 allocator 与 layout。
-            unsafe { bump.core_().deallocate_(blocks[index], layout) };
+            unsafe { deallocate_(blocks[index], layout) };
         }
         assert_eq!(count_live_(&bump), 6);
 
         for index in (1..12).step_by(2) {
             // SAFETY: 指针来自同一 allocator 与 layout。
-            unsafe { bump.core_().deallocate_(blocks[index], layout) };
+            unsafe { deallocate_(blocks[index], layout) };
         }
         assert_eq!(count_live_(&bump), 0);
         // 多页都空掉后只保留 root 页，其余归还。
@@ -1761,7 +1801,7 @@ mod tests_ {
         let block = bump.core_().allocate_(layout).expect("分配成功");
         let ptr = block_ptr_(block);
         // SAFETY: 指针来自同一 allocator 与 layout。
-        unsafe { bump.core_().deallocate_(ptr, layout) };
+        unsafe { deallocate_(ptr, layout) };
         assert_eq!(count_pages_(&bump), 1);
         assert_eq!(count_live_(&bump), 0);
 
@@ -1774,7 +1814,7 @@ mod tests_ {
         let again = bump.core_().allocate_(layout).expect("空页应当仍可复用");
         assert_eq!(count_live_(&bump), 1);
         // SAFETY: 指针来自同一 allocator 与 layout。
-        unsafe { bump.core_().deallocate_(block_ptr_(again), layout) };
+        unsafe { deallocate_(block_ptr_(again), layout) };
         assert_eq!(count_pages_(&bump), 1);
     }
 
@@ -1795,7 +1835,7 @@ mod tests_ {
         assert_eq!(count_pages_(&bump), 2);
         assert_eq!(count_live_(&bump), 1);
         // SAFETY: 指针来自同一 allocator 与 layout。
-        unsafe { bump.core_().deallocate_(block_ptr_(block), layout) };
+        unsafe { deallocate_(block_ptr_(block), layout) };
         assert_eq!(count_live_(&bump), 0);
         assert_eq!(count_pages_(&bump), 1);
     }
@@ -1830,7 +1870,7 @@ mod tests_ {
         assert_eq!(ptr.as_ptr() as usize % layout.align(), 0);
 
         // SAFETY: 同一 allocator 与 layout 的零尺寸分配。
-        unsafe { bump.core_().deallocate_(ptr, layout) };
+        unsafe { deallocate_(ptr, layout) };
         assert_eq!(count_pages_(&bump), 1);
     }
 
@@ -1849,7 +1889,7 @@ mod tests_ {
             let ptr = block_ptr_(block);
             assert_eq!(count_live_(&bump), 1);
             // SAFETY: 指针来自同一 allocator 与 layout。
-            unsafe { bump.core_().deallocate_(ptr, layout) };
+            unsafe { deallocate_(ptr, layout) };
             // 256 KiB 页也遵循“只保留 root 空页”的策略。
             assert_eq!(count_pages_(&bump), 1);
             assert_eq!(count_live_(&bump), 0);
@@ -1868,8 +1908,13 @@ mod tests_ {
     /// - 判定 / Assertion: 两者相等。
     #[test]
     fn allocator_handle_is_one_pointer() {
+        let handle = BumpListAlloc::new(PageSize::P1K).expect("1 KiB 页应当受支持");
         assert_eq!(
             core::mem::size_of::<BumpListAlloc<NoFreeList, Global>>(),
+            core::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            core::mem::size_of_val(&handle),
             core::mem::size_of::<usize>()
         );
     }

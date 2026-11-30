@@ -69,6 +69,40 @@ impl<A: Allocator + Send> InitPage<A> {
     /// `InitPage` 占用的 cell 数，也就是第一页的首个可分配 cell 下标。
     pub(crate) const CELLS: usize = mem::size_of::<Self>().div_ceil(PTR);
 
+    /// 校验页大小并计算第一页的布局 `(page_bytes, index_bytes, init_cells, layout)`。
+    fn prepare_layout_(
+        page_size: PageSize,
+        free_list: FreeListConfig,
+    ) -> Result<(usize, usize, usize, Layout), BumpListAllocError> {
+        let page_bytes = page_size.bytes();
+        let page_cells = page_size.cells();
+        if !page_size.is_supported() || page_cells < Page::CELLS + 2 {
+            return Err(BumpListAllocError::UnsupportedPageSize { page_size });
+        }
+        let init_cells = Self::CELLS;
+        let Some(required_cells) = init_cells.checked_add(2) else {
+            return Err(BumpListAllocError::PageSizeTooSmallForAllocator { page_size });
+        };
+        if required_cells > page_cells {
+            return Err(BumpListAllocError::PageSizeTooSmallForAllocator { page_size });
+        }
+        // 页级索引模式在 Page 区之后追加索引扩展区；扩展区不属于可分配 cell。
+        let index_bytes = if free_list.mode_.indexed() {
+            PageIndex::BYTES
+        } else {
+            0
+        };
+        let alloc_bytes = page_bytes
+            .checked_add(index_bytes)
+            .ok_or(BumpListAllocError::PageSizeTooSmallForAllocator { page_size })?;
+        // 第一页可能比普通页要求更高的对齐（由 `A` 决定），因此布局的 align 取
+        // `InitPage<A>` 的对齐；大小在索引模式下是 `page_size + PageIndex::BYTES`，
+        // 后续析构按同一布局归还。
+        let layout = Layout::from_size_align(alloc_bytes, mem::align_of::<Self>())
+            .map_err(|_| BumpListAllocError::InitPageAllocationFailed { page_size })?;
+        Ok((page_bytes, index_bytes, init_cells, layout))
+    }
+
     /// 申请第一页并在原地写入 `Page`、`A` 与 [`BumpListCore`]。
     ///
     /// 第一页使用 `page_size` 字节、按 `align_of::<InitPage<A>>()` 对齐的布局申请；
@@ -88,35 +122,8 @@ impl<A: Allocator + Send> InitPage<A> {
         page_size: PageSize,
         free_list: FreeListConfig,
     ) -> Result<NonNull<Self>, BumpListAllocError> {
-        let page_bytes = page_size.bytes();
-        let page_cells = page_size.cells();
-        if !page_size.is_supported() || page_cells < Page::CELLS + 2 {
-            return Err(BumpListAllocError::UnsupportedPageSize { page_size });
-        }
-
-        let init_cells = Self::CELLS;
-        let Some(required_cells) = init_cells.checked_add(2) else {
-            return Err(BumpListAllocError::PageSizeTooSmallForAllocator { page_size });
-        };
-        if required_cells > page_cells {
-            return Err(BumpListAllocError::PageSizeTooSmallForAllocator { page_size });
-        }
-
-        // 页级索引模式在 Page 区之后追加索引扩展区；扩展区不属于可分配 cell。
-        let index_bytes = if free_list.mode_.indexed() {
-            PageIndex::BYTES
-        } else {
-            0
-        };
-        let alloc_bytes = page_bytes
-            .checked_add(index_bytes)
-            .ok_or(BumpListAllocError::PageSizeTooSmallForAllocator { page_size })?;
-
-        // 第一页可能比普通页要求更高的对齐（由 `A` 决定），因此布局的 align 取
-        // `InitPage<A>` 的对齐；大小在索引模式下是 `page_size + PageIndex::BYTES`，
-        // 后续析构按同一布局归还。
-        let layout = Layout::from_size_align(alloc_bytes, mem::align_of::<Self>())
-            .map_err(|_| BumpListAllocError::InitPageAllocationFailed { page_size })?;
+        let (page_bytes, index_bytes, init_cells, layout) =
+            Self::prepare_layout_(page_size, free_list)?;
         let mem = alloc
             .allocate(layout)
             .map_err(|_| BumpListAllocError::InitPageAllocationFailed { page_size })?;

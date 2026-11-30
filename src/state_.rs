@@ -159,6 +159,8 @@ mod tests_ {
     /// - 判定 / Assertion: 两个锁位分别是最高位与次高位，掩码恰好是次高位减一。
     #[test]
     fn lock_bits_are_top_two_() {
+        let state = CoreState::new();
+        assert_eq!(state.state_.load(Ordering::Relaxed), 1);
         assert_eq!(LIST_LOCK_BIT, 1usize << (usize::BITS - 1));
         assert_eq!(BACKING_LOCK_BIT, 1usize << (usize::BITS - 2));
         assert_eq!(REF_COUNT_MASK, BACKING_LOCK_BIT - 1);

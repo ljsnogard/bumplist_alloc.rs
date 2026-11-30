@@ -70,29 +70,7 @@ fn free_list_reuses_freed_block() {
 ///   拆分出的剩余部分被继续复用。
 #[test]
 fn free_list_splits_large_block() {
-    let bump = BumpListAlloc::with_strategy::<MostFullFirst, _>(std::alloc::Global, PageSize::P4K)
-        .expect("4 KiB 页应当受支持");
-    let big_layout = Layout::from_size_align(256, 8).expect("布局合法");
-    let small_layout = Layout::from_size_align(100, 8).expect("布局合法");
-
-    let big = Allocator::allocate(&bump, big_layout).expect("big 分配成功");
-    let big_ptr = big.cast::<u8>().as_ptr();
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe { Allocator::deallocate(&bump, big.cast(), big_layout) };
-
-    let small = Allocator::allocate(&bump, small_layout).expect("small 分配成功");
-    let small2 = Allocator::allocate(&bump, small_layout).expect("small2 分配成功");
-
-    assert_eq!(small.cast::<u8>().as_ptr(), big_ptr);
-    let small2_ptr = small2.cast::<u8>().as_ptr() as usize;
-    assert!(small2_ptr > big_ptr as usize);
-    assert!(small2_ptr < big_ptr as usize + 256);
-
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe {
-        Allocator::deallocate(&bump, small.cast(), small_layout);
-        Allocator::deallocate(&bump, small2.cast(), small_layout);
-    }
+    assert_reuses_and_splits_::<MostFullFirst>();
 }
 
 /// 在 `bump` 上执行「分配 → 释放偶数下标 → 再分配」的碎片化 churn，返回仍然存活的块。
@@ -125,13 +103,41 @@ where
     blocks
 }
 
-/// 测试目标：free-list 在碎片化负载下打开的 Page 少于 `NoFreeList`。
-/// Test goal: free-list opens fewer pages than `NoFreeList` under a fragmentation workload.
-/// - 手段 / Method: 用 `CountingAlloc` 分别以 `NoFreeList` 与 `MostFullFirst` 跑同一份
-///   churn 负载，比较累计 Page 申请次数。
-/// - 判定 / Assertion: `MostFullFirst` 的累计 Page 申请次数严格小于 `NoFreeList`。
-#[test]
-fn free_list_opens_fewer_pages() {
+/// 释放一个 256 字节块后用策略 `S` 分配两个 100 字节块，断言大块被拆分复用。
+///
+/// Free a 256-byte block, allocate two 100-byte blocks through strategy `S`, and assert
+/// the large block is split and reused.
+fn assert_reuses_and_splits_<S: FreeListStrategy>() {
+    let bump = BumpListAlloc::with_strategy::<S, _>(std::alloc::Global, PageSize::P4K)
+        .expect("4 KiB 页应当受支持");
+    let big_layout = Layout::from_size_align(256, 8).expect("布局合法");
+    let small_layout = Layout::from_size_align(100, 8).expect("布局合法");
+
+    let big = Allocator::allocate(&bump, big_layout).expect("big 分配成功");
+    let big_ptr = big.cast::<u8>().as_ptr();
+    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
+    unsafe { Allocator::deallocate(&bump, big.cast(), big_layout) };
+
+    let small = Allocator::allocate(&bump, small_layout).expect("small 分配成功");
+    let small2 = Allocator::allocate(&bump, small_layout).expect("small2 分配成功");
+
+    assert_eq!(small.cast::<u8>().as_ptr(), big_ptr);
+    let small2_ptr = small2.cast::<u8>().as_ptr() as usize;
+    assert!(small2_ptr > big_ptr as usize);
+    assert!(small2_ptr < big_ptr as usize + 256);
+
+    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
+    unsafe {
+        Allocator::deallocate(&bump, small.cast(), small_layout);
+        Allocator::deallocate(&bump, small2.cast(), small_layout);
+    }
+}
+
+/// 用策略 `S` 跑 churn 负载，断言它比 `NoFreeList` 打开更少的 Page。
+///
+/// Run the churn workload through strategy `S` and assert it opens fewer pages than
+/// `NoFreeList`.
+fn assert_opens_fewer_pages_<S: FreeListStrategy>(strategy_name: &str) {
     let layout = Layout::from_size_align(16, 8).expect("布局合法");
     let total = 400usize;
 
@@ -140,16 +146,26 @@ fn free_list_opens_fewer_pages() {
     let _nofree_blocks = churn_(&nofree, layout, total);
     let nofree_pages = nofree_counters.allocs();
 
-    let (mf_alloc, mf_counters) = CountingAlloc::new();
-    let mf = BumpListAlloc::with_strategy::<MostFullFirst, _>(mf_alloc, PageSize::P1K)
+    let (strategy_alloc, strategy_counters) = CountingAlloc::new();
+    let strategy = BumpListAlloc::with_strategy::<S, _>(strategy_alloc, PageSize::P1K)
         .expect("1 KiB 页应当受支持");
-    let _mf_blocks = churn_(&mf, layout, total);
-    let mf_pages = mf_counters.allocs();
+    let _strategy_blocks = churn_(&strategy, layout, total);
+    let strategy_pages = strategy_counters.allocs();
 
     assert!(
-        mf_pages < nofree_pages,
-        "free-list 应复用空洞并打开更少的 Page：MostFullFirst {mf_pages} vs NoFreeList {nofree_pages}"
+        strategy_pages < nofree_pages,
+        "{strategy_name} 应复用空洞并打开更少的 Page：{strategy_name} {strategy_pages} vs NoFreeList {nofree_pages}"
     );
+}
+
+/// 测试目标：free-list 在碎片化负载下打开的 Page 少于 `NoFreeList`。
+/// Test goal: free-list opens fewer pages than `NoFreeList` under a fragmentation workload.
+/// - 手段 / Method: 用 `CountingAlloc` 分别以 `NoFreeList` 与 `MostFullFirst` 跑同一份
+///   churn 负载，比较累计 Page 申请次数。
+/// - 判定 / Assertion: `MostFullFirst` 的累计 Page 申请次数严格小于 `NoFreeList`。
+#[test]
+fn free_list_opens_fewer_pages() {
+    assert_opens_fewer_pages_::<MostFullFirst>("MostFullFirst");
 }
 
 /// 测试目标：多个线程并发分配/释放时，free-list 的选页/拆分裂逻辑不产生死锁或数据竞争。
@@ -188,29 +204,7 @@ fn free_list_concurrent_reuse() {
 #[cfg(feature = "tree_index")]
 #[test]
 fn tree_fit_reuses_and_splits() {
-    let bump = BumpListAlloc::with_strategy::<TreeFit, _>(std::alloc::Global, PageSize::P4K)
-        .expect("4 KiB 页应当受支持");
-    let big_layout = Layout::from_size_align(256, 8).expect("布局合法");
-    let small_layout = Layout::from_size_align(100, 8).expect("布局合法");
-
-    let big = Allocator::allocate(&bump, big_layout).expect("big 分配成功");
-    let big_ptr = big.cast::<u8>().as_ptr();
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe { Allocator::deallocate(&bump, big.cast(), big_layout) };
-
-    let small = Allocator::allocate(&bump, small_layout).expect("small 分配成功");
-    let small2 = Allocator::allocate(&bump, small_layout).expect("small2 分配成功");
-
-    assert_eq!(small.cast::<u8>().as_ptr(), big_ptr);
-    let small2_ptr = small2.cast::<u8>().as_ptr() as usize;
-    assert!(small2_ptr > big_ptr as usize);
-    assert!(small2_ptr < big_ptr as usize + 256);
-
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe {
-        Allocator::deallocate(&bump, small.cast(), small_layout);
-        Allocator::deallocate(&bump, small2.cast(), small_layout);
-    }
+    assert_reuses_and_splits_::<TreeFit>();
 }
 
 /// 测试目标：`TreeFit` 在碎片化负载下打开的 Page 少于 `NoFreeList`。
@@ -221,24 +215,7 @@ fn tree_fit_reuses_and_splits() {
 #[cfg(feature = "tree_index")]
 #[test]
 fn tree_fit_opens_fewer_pages() {
-    let layout = Layout::from_size_align(16, 8).expect("布局合法");
-    let total = 400usize;
-
-    let (nofree_alloc, nofree_counters) = CountingAlloc::new();
-    let nofree = BumpListAlloc::new_in(nofree_alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
-    let _nofree_blocks = churn_(&nofree, layout, total);
-    let nofree_pages = nofree_counters.allocs();
-
-    let (tf_alloc, tf_counters) = CountingAlloc::new();
-    let tf = BumpListAlloc::with_strategy::<TreeFit, _>(tf_alloc, PageSize::P1K)
-        .expect("1 KiB 页应当受支持");
-    let _tf_blocks = churn_(&tf, layout, total);
-    let tf_pages = tf_counters.allocs();
-
-    assert!(
-        tf_pages < nofree_pages,
-        "TreeFit 应复用空洞并打开更少的 Page：TreeFit {tf_pages} vs NoFreeList {nofree_pages}"
-    );
+    assert_opens_fewer_pages_::<TreeFit>("TreeFit");
 }
 
 /// 测试目标：`SegregatedFit` 能复用释放块并拆分大块。
@@ -247,29 +224,7 @@ fn tree_fit_opens_fewer_pages() {
 /// - 判定 / Assertion: 第一个小块复用大块起始地址，第二个落在大块范围内。
 #[test]
 fn segregated_fit_reuses_and_splits() {
-    let bump = BumpListAlloc::with_strategy::<SegregatedFit, _>(std::alloc::Global, PageSize::P4K)
-        .expect("4 KiB 页应当受支持");
-    let big_layout = Layout::from_size_align(256, 8).expect("布局合法");
-    let small_layout = Layout::from_size_align(100, 8).expect("布局合法");
-
-    let big = Allocator::allocate(&bump, big_layout).expect("big 分配成功");
-    let big_ptr = big.cast::<u8>().as_ptr();
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe { Allocator::deallocate(&bump, big.cast(), big_layout) };
-
-    let small = Allocator::allocate(&bump, small_layout).expect("small 分配成功");
-    let small2 = Allocator::allocate(&bump, small_layout).expect("small2 分配成功");
-
-    assert_eq!(small.cast::<u8>().as_ptr(), big_ptr);
-    let small2_ptr = small2.cast::<u8>().as_ptr() as usize;
-    assert!(small2_ptr > big_ptr as usize);
-    assert!(small2_ptr < big_ptr as usize + 256);
-
-    // SAFETY: 指针来自同一 allocator 与 layout，且只释放一次。
-    unsafe {
-        Allocator::deallocate(&bump, small.cast(), small_layout);
-        Allocator::deallocate(&bump, small2.cast(), small_layout);
-    }
+    assert_reuses_and_splits_::<SegregatedFit>();
 }
 
 /// 测试目标：相邻空闲块按两种释放顺序都能合并，合并后的块可满足更大的请求。

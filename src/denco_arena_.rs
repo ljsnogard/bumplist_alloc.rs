@@ -38,6 +38,7 @@ use crate::{Box, BumpListAlloc, FreeListStrategy};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BumpListArenaError;
 
+// qual:allow(dry, boilerplate) reason: "零依赖，手写 Display 沿用项目既有惯例"
 impl fmt::Display for BumpListArenaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("BumpListAlloc arena allocation failed")

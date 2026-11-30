@@ -31,6 +31,12 @@ use crate::page_::{CellIndex, Page};
 /// 精确尺寸类的上界（含）。
 pub(crate) const PAGE_CLASS_EXACT: usize = 48;
 
+/// 第一个几何尺寸类对应的 2 的幂次；用于 `class_of_` / `class_lower_` 互推。
+const CLASS_BITS_BASE: usize = 5;
+
+/// 打包槽位前驱 / 后继时，后继所在的半字位移。
+const LINK_HALF_BITS: u32 = 16;
+
 /// 尺寸类总数：0..=48 为精确类，49..=58 为按 2 的幂分段的粗类。
 pub(crate) const PAGE_CLASSES: usize = 59;
 
@@ -55,7 +61,7 @@ pub(crate) fn class_of_(value: CellIndex) -> usize {
     // value >= 49；`floor(log2(value - 1))` 在 5..=15 之间。正常情况下值不会超过
     // `MAX_PAGE_CELLS`；这里仍饱和到最后一个类，避免异常数据造成越界。
     let bits = (usize::BITS - 1 - (value - 1).leading_zeros()) as usize;
-    (PAGE_CLASS_EXACT + 1 + bits.saturating_sub(5)).min(PAGE_CLASSES - 1)
+    (PAGE_CLASS_EXACT + 1 + bits.saturating_sub(CLASS_BITS_BASE)).min(PAGE_CLASSES - 1)
 }
 
 /// 尺寸类的下界（含）。
@@ -65,7 +71,7 @@ pub(crate) fn class_lower_(class: usize) -> CellIndex {
     if class <= PAGE_CLASS_EXACT {
         return class as CellIndex;
     }
-    let bits = class - PAGE_CLASS_EXACT - 1 + 5;
+    let bits = class - PAGE_CLASS_EXACT - 1 + CLASS_BITS_BASE;
     let geometric = (1usize << bits) + 1;
     geometric.max(PAGE_CLASS_EXACT + 1) as CellIndex
 }
@@ -162,13 +168,13 @@ impl PageIndex {
     pub(crate) fn slot_links_(&self, slot: u16) -> (u16, u16) {
         debug_assert!((slot as usize) < PAGE_INDEX_NODES);
         let packed = self.links_[slot as usize];
-        (packed as u16, (packed >> 16) as u16)
+        (packed as u16, (packed >> LINK_HALF_BITS) as u16)
     }
 
     /// 写入槽位的前驱 / 后继。
     pub(crate) fn set_slot_links_(&mut self, slot: u16, prev: u16, next: u16) {
         debug_assert!((slot as usize) < PAGE_INDEX_NODES);
-        self.links_[slot as usize] = (prev as u32) | ((next as u32) << 16);
+        self.links_[slot as usize] = (prev as u32) | ((next as u32) << LINK_HALF_BITS);
     }
 
     /// 某个尺寸类的链表头槽位。
