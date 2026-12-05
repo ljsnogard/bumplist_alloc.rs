@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 只要没有未结束的借用，`BumpListAlloc` 可以自由移动、放进结构体或返回。
 
 也可以让容器拥有 arena 句柄；`Vec::clone` 会克隆句柄（引用计数 +1）并在同一个 arena
-里分配新缓冲区：
+里分配新缓冲区（`Vec::clone` 只要求 `Allocator + Clone`，不要求 `AllocatorClone`）：
 
 ```rust
 use bumplist_alloc::{BumpListAlloc, PageSize};
@@ -181,7 +181,13 @@ cargo test --features std
 ## 特性
 
 - 标准 `core::alloc::Allocator`：`BumpListAlloc` 与 `&BumpListAlloc` 都可用；句柄是
-  单指针、可移动的，并实现引用计数式 `Clone` 与 `AllocatorClone`；
+  单指针、可移动的，`BumpListAlloc` 实现引用计数式 `Clone` 与 `AllocatorClone`
+  （clone 仍指向同一 arena）；`Arc<BumpListAlloc>` / `Rc<BumpListAlloc>` 的
+  `Allocator` / `AllocatorClone` 由 std 的 `alloc` 侧直接提供，无需本 crate 转发；
+- `BumpListAllocRef`：把稳定 `Deref` 句柄适配成本地 allocator 类型，用于
+  `denco_arena` 的 `TrArena` / `TrArenaBytes` / `TrAllocSource` 转发与 `Box` 等场景；
+  只有受信任句柄（`&BumpListAlloc` / `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>`，
+  或自定义 `unsafe impl TrStableCloneHandle`）才让包装实现 `AllocatorClone`；
 - `big_page`：开启后支持超过普通页容量的单次分配；大页使用独立的 `BigPageList`，
   释放后立即归还 backing，普通页热路径与空页策略不变。关闭时保持旧行为；
 - `free-list`：通过 `BumpListAlloc` 的**泛型参数**选择策略——`BumpListAlloc<S = NoFreeList, A = Global>`
@@ -200,7 +206,8 @@ cargo test --features std
 - `denco_arena`：额外实现 `abs_denco::de::TrArena` / `TrArenaBytes`，让
   `MpDecoder::new_in` 可以把字符串 / 字节切片分配进同一个分配器；`TrArena::Ref<T>` 是
   `Box`，析构时运行 `T` 的析构函数并调用 `Page::release_page_` 把块归还到页内；
-- `Clone` 只增加第一页 Core 里的引用计数，不复制 arena；`Arc` / `Rc` 仍可用于外部共享；
+- `BumpListAlloc` 的 `Clone` 只增加第一页 Core 里的引用计数，不复制 arena；`Arc` /
+  `Rc` 可以直接作为外部共享句柄；
 - 默认 `A = Global`；`A: Send` 时 `BumpListAlloc` 是 `Send + Sync`（`A` 的访问由
   backing lock 串行化，不要求 `A: Sync`）；
 - 所有普通 Page 同大小；第一页永久保留，此外最多保留一个空 Page，其余空页归还；

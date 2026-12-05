@@ -16,8 +16,13 @@
 （新增 issue 时在此登记；关闭的保留编号并标注状态）
 
 - [#1 `BumpListAllocRef<D>` 不应泛型转发 `AllocatorClone`：下游安全 `D::clone` 可使
-  std 容器触发 UB](https://github.com/ljsnogard/bumplist_alloc.rs/issues/1) —— **提案
-  （待批准）**；A1/A2 方案与 Miri 复现见 issue。批准前不改代码。
+  std 容器触发 UB](https://github.com/ljsnogard/bumplist_alloc.rs/issues/1) ——
+  **已定稿（A2 + D），已在 `feat/stable-clone-handle` 实施**：保留 `BumpListAlloc`
+  自身的 `AllocatorClone`；新增 `unsafe trait TrStableCloneHandle`（`&BumpListAlloc` /
+  `Arc` / `Rc` 提供 impl）把 `BumpListAllocRef` 的 `AllocatorClone` 收窄为受信任句柄；
+  overflow `panic!` 作为唯一理论偏差记录（D1 选 b）；`compile_fail` doctest 防回归。
+  提案、Miri 复现与完整契约（C1–C5）见 issue；本地摘要见
+  [`clone-refcount-20261119-1955.md`](clone-refcount-20261119-1955.md)。
 - 关联：`ljsnogard/smux_v1.rs#1`（用 `bumplist_alloc` 取代 `sw-scope`）。
 
 ---

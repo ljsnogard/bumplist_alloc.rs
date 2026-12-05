@@ -1404,7 +1404,9 @@ impl BumpListCore {
 ///
 /// `BumpListAlloc::clone` 只增加第一页 Core 里的引用计数，不复制 Page，也不复制底层
 /// 分配器 `A`；所有 clone 共享同一个 arena。最后一个句柄析构时才归还所有 Page 与
-/// 第一页内存。需要 `Arc` / `Rc` 等外部共享句柄时仍可使用 [`BumpListAllocRef`](crate::BumpListAllocRef)。
+/// 第一页内存。`Arc` / `Rc` 可以直接作为外部共享句柄（std 已为它们提供
+/// `Allocator` / `AllocatorClone`）；需要转发 `denco_arena` 的 arena trait 或适配
+/// `Box` 等稳定 `Deref` 句柄时再用 [`BumpListAllocRef`](crate::BumpListAllocRef)。
 ///
 /// # 线程安全
 ///
@@ -1454,6 +1456,11 @@ impl<S: FreeListStrategy, A: Allocator + Send> Clone for BumpListAlloc<S, A> {
     ///
     /// 引用计数达到可表示上限时 panic；该上限为低位掩码（64 位平台 `2^62 - 1`），
     /// 实际使用中不可达。
+    ///
+    /// 这也是本 crate 对 [`AllocatorClone`] 契约「clone 不得 unwind」的**唯一理论
+    /// 偏差**（见下方 `AllocatorClone` impl 的 SAFETY 注释与
+    /// `dev-notes/clone-refcount-20261119-1955.md`）：64 位平台需要约 `2^62` 个同时
+    /// 存活的句柄才能触达，std 的 `Arc::clone` 在同类引用计数溢出下直接 abort。
     fn clone(&self) -> Self {
         self.core_().clone_ref_();
         Self {
@@ -1625,8 +1632,17 @@ unsafe impl<S: FreeListStrategy, A: Allocator + Send> Allocator for BumpListAllo
     }
 }
 
-// SAFETY: `Clone` 只增加共享 Core 的引用计数；clone 与原来的句柄指向同一个 arena，
-// 因此任意 clone 都能释放另一 clone 分配的块。
+// SAFETY: `Clone` 只增加共享 Core 的引用计数，clone 与原来的句柄指向同一个 arena，
+// 因此任意 clone 都能释放另一 clone 分配的块（C1）；`Clone` 不申请 / 不复制 Page，
+// `Drop` 只在最后一个句柄时释放 Page，所以 move / drop 不会让其它 clone 的块失效
+// （C2）；类型实现了 `Drop`，因此 `!Copy`（C4）。
+//
+// 唯一理论偏差是 C3（clone 不得 unwind）：引用计数溢出时 `clone_ref_` 会 `panic!`
+// （`src/state_.rs`）。64 位平台需要约 `2^62` 个同时存活的句柄才能触达，实际不可达；
+// 32 位平台也需要约 `2^30` 次 `mem::forget(clone)` 的病态程序。std 的 `Arc::clone`
+// 在同样溢出下直接 abort。考虑到改 abort 需要新增 `#![feature(core_intrinsics)]`、
+// 扩大未稳定 API 面，本 crate 选择保留 `panic!` 并在文档中明确记录该偏差，理由见
+// `dev-notes/clone-refcount-20261119-1955.md`。
 unsafe impl<S: FreeListStrategy, A: Allocator + Send> AllocatorClone for BumpListAlloc<S, A> {}
 
 #[cfg(test)]

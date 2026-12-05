@@ -198,9 +198,9 @@ fn cloned_handles_share_arena() {
 }
 
 /// 测试目标：`BumpListAlloc` 作为拥有型 `Vec` allocator 可用，且 `Vec::clone` 通过
-/// `AllocatorClone` 共享同一 arena。
-/// Test goal: `BumpListAlloc` works as an owned `Vec` allocator, and `Vec::clone` shares
-/// the same arena through `AllocatorClone`.
+/// `Allocator + Clone` 克隆句柄、在同一 arena 中分配新缓冲区。
+/// Test goal: `BumpListAlloc` works as an owned `Vec` allocator; `Vec::clone` only
+/// requires `Allocator + Clone` and clones the handle to allocate in the same arena.
 /// - 手段 / Method: 用 `Vec<u32, TestBump>` 写入数据并 clone；先 drop 原 Vec，再 drop
 ///   clone。
 /// - 判定 / Assertion: 两份数据一致；drop 原 Vec 时第一页仍存活；全部 drop 后 Page
