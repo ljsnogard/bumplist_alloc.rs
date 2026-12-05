@@ -15,7 +15,10 @@
 
 （新增 issue 时在此登记；关闭的保留编号并标注状态）
 
-- 暂无。
+- [#1 `BumpListAllocRef<D>` 不应泛型转发 `AllocatorClone`：下游安全 `D::clone` 可使
+  std 容器触发 UB](https://github.com/ljsnogard/bumplist_alloc.rs/issues/1) —— **提案
+  （待批准）**；A1/A2 方案与 Miri 复现见 issue。批准前不改代码。
+- 关联：`ljsnogard/smux_v1.rs#1`（用 `bumplist_alloc` 取代 `sw-scope`）。
 
 ---
 
