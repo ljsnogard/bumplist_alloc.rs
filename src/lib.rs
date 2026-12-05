@@ -3,8 +3,9 @@
 //! 设计目标：
 //!
 //! - 标准 [`core::alloc::Allocator`]：`BumpListAlloc` 与 `&BumpListAlloc` 都可用；
-//!   `Arc` / `Rc` / `Box` 等稳定 `Deref` 句柄通过 [`BumpListAllocRef`] 适配。按借用
-//!   使用时的块带有借用生命周期；
+//!   `Arc` / `Rc` 的 `Allocator` / `AllocatorClone` 由 std 直接提供，`Box` 等稳定
+//!   `Deref` 句柄可通过 [`BumpListAllocRef`] 适配成本地 allocator 类型。按借用使用时
+//!   的块带有借用生命周期；
 //! - `Clone` 只增加共享第一页 Core 的引用计数，不复制 Page 或底层分配器；最后一个
 //!   句柄析构时才归还所有 Page。`A: Send` 时 `Send + Sync`（不要求 `A: Sync`）；
 //! - 每个实例的所有普通 Page 大小相同，页大小从有限的 [`PageSize`] 选项中选取；
@@ -81,6 +82,7 @@ mod init_page_;
 mod page_;
 mod page_index_;
 mod page_size_;
+mod stable_handle_;
 mod state_;
 
 pub use alloc_::BumpListAlloc;
@@ -93,6 +95,7 @@ pub use error_::BumpListAllocError;
 pub use free_list_::TreeFit;
 pub use free_list_::{FreeListStrategy, LeastFullFirst, MostFullFirst, NoFreeList, SegregatedFit};
 pub use page_size_::{MAX_PAGE_BYTES, MAX_PAGE_CELLS, PageSize};
+pub use stable_handle_::TrStableCloneHandle;
 
 /// 导出依赖的 crate
 pub mod x_deps {
