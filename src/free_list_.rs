@@ -1,4 +1,4 @@
-//! free-list 策略：trait 与内置策略标记类型。
+//! free-list 与组合分配策略：trait、内置策略标记类型与 `AllocStrategy`。
 //!
 //! free-list 特性让用户主动归还的内存进入一个已回收列表，供后续分配复用。是否启用由
 //! [`BumpListAlloc`](crate::BumpListAlloc) 的**编译期泛型参数**决定：默认
@@ -9,9 +9,13 @@
 //! 分发：`ENABLED` 决定是否启用 free-list，`prefer_page` / `prefer_block` 分别决定页级
 //! 与块级的选择顺序。用户可以通过实现 [`FreeListStrategy`] 定义自己的策略。
 //!
-//! > 注意：在到达 1.0 之前，[`FreeListStrategy`] 的方法面可能随 free-list 的实现扩展而
-//! > 增加；第三方实现需要跟随更新。这是「允许用户自定义策略」与「未来可扩展」之间的
-//! > 有意取舍。
+//! [`AllocStrategy`] 是更高一层的组合维度：内置 free-list 策略通过 blanket impl 自动
+//! 成为「大页关闭」的分配策略；[`BigPage`](crate::BigPage) 在任意策略之上打开大页。
+//! 这样 free-list 与 big-page 两个维度可以独立组合，而无需继续增加泛型参数。
+//!
+//! > 注意：在到达 1.0 之前，[`FreeListStrategy`] 与 [`AllocStrategy`] 的方法面可能随
+//! > 实现扩展而增加；第三方实现需要跟随更新。这是「允许用户自定义策略」与「未来可扩展」
+//! > 之间的有意取舍。
 
 /// 页级 free-list 策略。
 ///
@@ -72,6 +76,41 @@ pub trait FreeListStrategy {
     fn prefer_block(a: u16, b: u16) -> bool {
         a < b
     }
+}
+
+/// 组合分配策略：把 free-list 与 big-page 等维度组合成一个编译期策略。
+///
+/// 每个内置 [`FreeListStrategy`] 都通过 blanket impl 自动实现本 trait，且
+/// [`BIG_PAGE`](AllocStrategy::BIG_PAGE) 为 `false`；[`BigPage`](crate::BigPage) 在
+/// 任意 `AllocStrategy` 之上把大页打开。这样默认行为保持不变，用户可以在构造时通过
+/// 类型参数显式选择组合。
+///
+/// # Examples
+///
+/// ```
+/// use bumplist_alloc::{AllocStrategy, BigPage, MostFullFirst, NoFreeList};
+///
+/// // 内置 free-list 策略默认关闭大页。
+/// assert!(!<NoFreeList as AllocStrategy>::BIG_PAGE);
+/// assert!(!<MostFullFirst as AllocStrategy>::BIG_PAGE);
+///
+/// // 组合器打开大页，并保留 P 的 free-list 维度。
+/// assert!(<BigPage<MostFullFirst> as AllocStrategy>::BIG_PAGE);
+/// ```
+pub trait AllocStrategy {
+    /// 该策略使用的 free-list 维度。
+    type FreeList: FreeListStrategy;
+
+    /// 是否启用大页。
+    ///
+    /// `false` 时超过普通页容量的请求返回 [`AllocError`](core::alloc::AllocError)；
+    /// `true` 时由独立的单块大页承接。
+    const BIG_PAGE: bool;
+}
+
+impl<S: FreeListStrategy> AllocStrategy for S {
+    type FreeList = S;
+    const BIG_PAGE: bool = false;
 }
 
 /// 默认策略：关闭 free-list，等价于引入该特性之前的行为。
@@ -249,15 +288,18 @@ impl FreeListMode {
     }
 }
 
-/// 把某个编译期 [`FreeListStrategy`] 擦除成运行时可调用的配置。
+/// 把某个编译期 [`AllocStrategy`] 擦除成运行时可调用的配置。
 ///
-/// `BumpListCore` 是非泛型类型，不能直接携带 `S`；这里把 `S` 的 `ENABLED` / `MODE` 与
-/// 两个选块 / 选页钩子固化为一组函数指针，构造时写入 Core。`NoFreeList` 的 `mode_` 为
-/// [`FreeListMode::Off`]，因此 free-list 代码路径在运行期被一次分支跳过（时间开销可忽略）。
+/// `BumpListCore` 是非泛型类型，不能直接携带 `S`；这里把 `S::FreeList` 的
+/// `ENABLED` / `MODE` 与两个选块 / 选页钩子，以及 `S::BIG_PAGE`，固化为一组运行期
+/// 字段，构造时写入 Core。`NoFreeList` 的 `mode_` 为 [`FreeListMode::Off`]、
+/// `big_page_` 为 `false`，因此相关代码路径在运行期被一次分支跳过。
 #[derive(Clone, Copy)]
 pub(crate) struct FreeListConfig {
     /// free-list 实现模式。
     pub(crate) mode_: FreeListMode,
+    /// 是否启用大页策略；紧跟在 `mode_` 后面以复用 padding，保持配置仍为 24 字节。
+    pub(crate) big_page_: bool,
     /// 页级选页钩子（仅 `PerPage` 模式使用）。
     pub(crate) prefer_page_: fn(u16, u16) -> bool,
     /// 块级选块钩子（仅 `PerPage` 模式使用）。
@@ -266,11 +308,12 @@ pub(crate) struct FreeListConfig {
 
 impl FreeListConfig {
     /// 由编译期策略 `S` 构造配置。
-    pub(crate) fn of_<S: FreeListStrategy>() -> Self {
+    pub(crate) fn of_<S: AllocStrategy>() -> Self {
         Self {
-            mode_: FreeListMode::from_u8_(S::MODE),
-            prefer_page_: S::prefer_page,
-            prefer_block_: S::prefer_block,
+            mode_: FreeListMode::from_u8_(S::FreeList::MODE),
+            big_page_: S::BIG_PAGE,
+            prefer_page_: S::FreeList::prefer_page,
+            prefer_block_: S::FreeList::prefer_block,
         }
     }
 }

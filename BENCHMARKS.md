@@ -205,3 +205,58 @@ cargo bench --bench small_alloc
 
 要扩展场景，在 [`benches/strategies.rs`](benches/strategies.rs) 的 `Scenario` 枚举里新增
 变体，并在 `run_` 中实现负载；`ops()` 用于 ns/op 归一化。
+
+## 7. BigPage 策略化前后（2026-12-07）
+
+- 基线：`350771011b549219b21edd4ea78cc36f94de88b7`（main head）；
+  新实现：分支 `feat/big-page-policy`（`AllocStrategy` + `BigPage`，删除 `big_page`
+  Cargo 特性）。
+- 方法：同一台机器、`taskset -c 2`、bench profile；每个基准独立进程重复运行，
+  去掉一个最好值和一个最差值后记录算术平均 / 中位数。
+  - `small_alloc`：15 次运行（每次内部 best-of-5）；
+  - `strategies`：21 次运行（每次内部 best-of-5）；
+  - 环境：Intel Celeron J3455，4 vCPU；系统负载约 0.3（跑基准时可能升到 2 左右，
+    因此同时复测了旧二进制做对照）。
+
+### 7.1 `small_alloc`（ns/op，越小越好）
+
+| 构造 | 平均 | 中位数 | 相对旧默认 |
+| --- | ---: | ---: | ---: |
+| 旧默认（无大页） | 77.24 | 77.28 | — |
+| 旧 `big_page` 特性构建 / 小分配 | 77.58 | 77.49 | +0.44% |
+| 新默认（`NoFreeList`，大页关闭） | 78.39 | 78.40 | **+1.49%** |
+| 新 `BigPage` 策略 / 未产生大页 | 79.67 | 79.46 | +3.15% |
+| 新 `BigPage` 策略 / 一个 live 大页 | 79.54 | 79.51 | +2.98% |
+
+### 7.2 `strategies`（µs，去极值后平均 / 中位数）
+
+| 场景 | 旧 NoFreeList 平均 | 新 NoFreeList 平均 | 新中位数 | 变化 | 峰值页数（旧/新） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bump` | 45.13 | 45.97 | 46.00 | +1.88% | 13 / 13 |
+| `alloc_test` | 49.44 | 50.08 | 50.60 | +1.29% | 22 / 22 |
+| `churn` | 56.52 | 56.12 | 56.30 | -0.70% | 19 / 19 |
+| `recommend` | 73.66 | 73.93 | 74.70 | +0.36% | 19 / 19 |
+| `fragmentation` | 83.84 | 83.96 | 84.60 | +0.14% | 167 / 167 |
+| `pinned` | 36.87 | 37.44 | 37.40 | +1.53% | 12 / 12 |
+
+free-list 策略（`MostFullFirst` / `LeastFullFirst` / `SegregatedFit`）的耗时变化在
+`-3.05%` ~ `+1.47%` 之间，方向不一致，属于测量噪声；所有场景的峰值页数完全一致。
+
+### 7.3 结论与实现取舍
+
+- **默认路径最差约 +1.5% ~ +1.9%**（`small_alloc` / `strategies` 的 NoFreeList），
+  没有出现“严重性能影响”（未达到 5% 阈值）。
+- `BigPage` 策略但未产生大页时约 +3%；这是 Core 常驻大页字段 + 页空 tag 检查的
+  一次性/冷路径代价，且大页是显式 opt-in。
+- 最初按 `align <= PTR` 分支实现 `fits_page_`，基准显示约 3%–4% 回退；最终改为
+  无分支的 `needed_span_` 上界判断（`align <= PTR` 时与旧 size-only 等价），把默认
+  回退压到约 1.5%。
+- 峰值页数在所有 `strategies` 场景中与旧实现完全一致；没有因为 Core +16 字节或
+  `fits_page_` 收紧而增加页数。
+
+复现：
+
+```bash
+cargo bench --bench small_alloc
+cargo bench --bench strategies
+```

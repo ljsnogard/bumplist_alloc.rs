@@ -7,7 +7,6 @@
 //!
 //! ```bash
 //! cargo bench --bench free_list
-//! cargo bench --features big_page --bench free_list
 //! ```
 
 use core::alloc::{AllocError, Allocator, Layout};

@@ -1,9 +1,7 @@
-//! `big_page` 特性的集成测试：独立大页链表、混合分配与回收。
+//! `BigPage` 策略的集成测试：独立大页链表、混合分配与回收。
 //!
-//! Integration tests for the `big_page` feature: the separate big-page list, mixed
+//! Integration tests for the `BigPage` policy: the separate big-page list, mixed
 //! allocations, and reclamation.
-#![cfg(feature = "big_page")]
-
 mod common;
 
 use std::{
@@ -12,10 +10,10 @@ use std::{
     vec::Vec,
 };
 
-use bumplist_alloc::{BumpListAlloc, NoFreeList, PageSize};
+use bumplist_alloc::{AllocStrategy, BigPage, BumpListAlloc, MostFullFirst, PageSize};
 use common::CountingAlloc;
 
-type TestBump = BumpListAlloc<NoFreeList, CountingAlloc>;
+type TestBump = BumpListAlloc<BigPage, CountingAlloc>;
 
 /// 一块仍然活跃的测试分配。
 struct LiveBlock {
@@ -45,7 +43,7 @@ impl LiveBlock {
     /// # Safety
     ///
     /// 必须只为同一个 allocator 与 layout 调用一次。
-    unsafe fn release_(&self, bump: &TestBump) {
+    unsafe fn release_<S: AllocStrategy, A: Allocator + Send>(&self, bump: &BumpListAlloc<S, A>) {
         // SAFETY: 由调用方保证 allocator / layout / 一次性。
         unsafe { Allocator::deallocate(bump, self.ptr_, self.layout_) };
     }
@@ -64,12 +62,12 @@ impl LiveBlock {
 #[test]
 fn oversized_allocation_uses_big_page_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let allocs_after_init = counters.allocs();
     let layout = Layout::from_size_align(8 * 1024, 8).expect("布局合法");
 
     let block = Allocator::allocate(&bump, layout)
-        .expect("开启 big_page 后 8 KiB 请求应当成功")
+        .expect("选择 BigPage 策略后 8 KiB 请求应当成功")
         .cast::<u8>();
     assert_eq!(counters.allocs(), allocs_after_init + 1);
     assert!(
@@ -106,7 +104,7 @@ fn oversized_allocation_uses_big_page_() {
 #[test]
 fn mixed_small_and_big_allocations_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let small = Layout::from_size_align(24, 8).expect("布局合法");
     let big = Layout::from_size_align(3 * 1024, 8).expect("布局合法");
     let mut live = Vec::new();
@@ -172,7 +170,7 @@ fn mixed_small_and_big_allocations_() {
 #[test]
 fn big_allocation_respects_large_alignment_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let align = 64 * 1024;
     let layout = Layout::from_size_align(8 * 1024, align).expect("布局合法");
 
@@ -206,7 +204,7 @@ fn big_allocation_respects_large_alignment_() {
 #[test]
 fn big_box_release_returns_backing_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let layout = Layout::new::<[u8; 16 * 1024]>();
     let block = Allocator::allocate(&bump, layout)
         .expect("大块分配应当成功")
@@ -237,7 +235,7 @@ fn big_box_release_returns_backing_() {
 #[test]
 fn big_page_is_returned_immediately_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let after_init = (counters.allocs(), counters.deallocs());
     let big = Layout::from_size_align(8 * 1024, 8).expect("布局合法");
 
@@ -256,9 +254,9 @@ fn big_page_is_returned_immediately_() {
     assert_eq!(counters.allocs(), counters.deallocs());
 }
 
-/// 测试目标：开启 `big_page` 但只做小分配时，backing 布局与关闭 feature 时完全一致。
-/// Test goal: With `big_page` enabled but only small allocations, backing layouts match
-/// the feature-off behavior.
+/// 测试目标：选择 `BigPage` 策略但只做小分配时，backing 布局与默认策略一致。
+/// Test goal: With the `BigPage` policy but only small allocations, backing layouts match
+/// the default-policy behavior.
 /// - 手段：1 KiB 页上分配 200 个 24 字节小块，抽读后全部释放并析构 arena。
 /// - 判定：每次 backing 申请的大小都是 1 KiB；申请 / 释放次数配平。
 ///
@@ -269,7 +267,7 @@ fn big_page_is_returned_immediately_() {
 #[test]
 fn small_only_workload_keeps_page_layout_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let layout = Layout::from_size_align(24, 8).expect("布局合法");
     let mut blocks = Vec::new();
     for index in 0..200u8 {
@@ -312,11 +310,11 @@ fn small_only_workload_keeps_page_layout_() {
 #[test]
 fn vec_can_grow_beyond_page_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let mut values: Vec<u8, &TestBump> = Vec::new_in(&bump);
     values
         .try_reserve(8 * 1024)
-        .expect("开启 big_page 后 Vec 扩容应当成功");
+        .expect("选择 BigPage 策略后 Vec 扩容应当成功");
     values.extend(std::iter::repeat_n(0x7E, 8 * 1024));
     assert_eq!(values.len(), 8 * 1024);
     assert!(values.iter().all(|byte| *byte == 0x7E));
@@ -336,7 +334,7 @@ fn vec_can_grow_beyond_page_() {
 #[test]
 fn drop_with_live_big_allocation_() {
     let (alloc, counters) = CountingAlloc::new();
-    let bump = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
     let layout = Layout::from_size_align(16 * 1024, 8).expect("布局合法");
     let block = Allocator::allocate(&bump, layout)
         .expect("大块分配应当成功")
@@ -359,7 +357,8 @@ fn drop_with_live_big_allocation_() {
 /// - Verdict: each thread reads its own pattern and the arena drops cleanly.
 #[test]
 fn concurrent_mixed_allocations_() {
-    let bump = BumpListAlloc::new(PageSize::P4K).expect("4 KiB 页应当受支持");
+    let bump = BumpListAlloc::with_big_page(std::alloc::Global, PageSize::P4K)
+        .expect("4 KiB 页应当受支持");
     let small = Layout::from_size_align(64, 8).expect("布局合法");
     let big = Layout::from_size_align(16 * 1024, 8).expect("布局合法");
 
@@ -392,4 +391,129 @@ fn concurrent_mixed_allocations_() {
     });
 
     drop(bump);
+}
+
+/// 测试目标：`fits_page_` 收紧后，高对齐的小请求在默认策略下被拒绝，而 `BigPage`
+/// 策略能承接它；这是「能不能保证放进普通页」与「只按 size 判断」的分界。
+/// Test goal: After tightening `fits_page_`, a highly aligned small request is rejected
+/// under the default policy but served by `BigPage`; this is the boundary between
+/// "guaranteed to fit a normal page" and "size-only".
+///
+/// - 手段 / Means: 1 KiB 页上请求 976 字节、4096 对齐（数据 cell 放得下，但对齐
+///   padding 放不下）；分别用默认策略与 `with_big_page` 构造 arena。
+/// - 判定 / Verdict: 默认策略返回 `AllocError` 且不增加 backing 申请；`BigPage` 返回
+///   4096 对齐的块，首尾可读写，释放后计数配平。
+#[test]
+fn alignment_boundary_default_rejects_and_big_page_accepts_() {
+    let layout = Layout::from_size_align(976, 4096).expect("布局合法");
+
+    let (alloc, counters) = CountingAlloc::new();
+    let default = BumpListAlloc::new_in(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let allocs_after_init = counters.allocs();
+    assert!(
+        Allocator::allocate(&default, layout).is_err(),
+        "默认策略不保证能放进普通页时应当拒绝"
+    );
+    assert_eq!(counters.allocs(), allocs_after_init);
+    drop(default);
+    assert_eq!(counters.allocs(), counters.deallocs());
+
+    let (alloc, counters) = CountingAlloc::new();
+    let bump = BumpListAlloc::with_big_page(alloc, PageSize::P1K).expect("1 KiB 页应当受支持");
+    let block = Allocator::allocate(&bump, layout)
+        .expect("BigPage 策略应当承接高对齐小请求")
+        .cast::<u8>();
+    assert_eq!(block.as_ptr().addr() % layout.align(), 0);
+    // SAFETY: 块至少 976 字节，首尾写入都在 layout 内。
+    unsafe {
+        block.as_ptr().write(0x5A);
+        block.as_ptr().add(layout.size() - 1).write(0xC3);
+        assert_eq!(block.as_ptr().read(), 0x5A);
+        assert_eq!(block.as_ptr().add(layout.size() - 1).read(), 0xC3);
+    }
+    // SAFETY: 同一 allocator / layout，且只释放一次。
+    unsafe { Allocator::deallocate(&bump, block, layout) };
+    drop(bump);
+    assert_eq!(counters.allocs(), counters.deallocs());
+}
+
+/// 测试目标：`BigPage` 与 free-list 组合时，大页不进入页级索引 / 空闲链，
+/// 普通小块的复用与回收不受影响。
+/// Test goal: With `BigPage` combined with a free-list strategy, big pages never enter
+/// the page index / free chain and normal small-block reuse still works.
+///
+/// - 手段 / Means: 用 `BigPage<MostFullFirst>` 和 1 KiB 页，先分配一批 24 字节小块并
+///   释放一半，再分配/释放 3 KiB 大块，最后再分配小块并全部释放。
+/// - 判定 / Verdict: 所有小块内容正确；大页申请大于 1 KiB；析构后 backing 申请 / 释放
+///   次数配平。
+#[test]
+fn big_page_combines_with_free_list_() {
+    let (alloc, counters) = CountingAlloc::new();
+    let bump = BumpListAlloc::with_policy::<BigPage<MostFullFirst>>(alloc, PageSize::P1K)
+        .expect("1 KiB 页应当受支持");
+    let small = Layout::from_size_align(24, 8).expect("布局合法");
+    let big = Layout::from_size_align(3 * 1024, 8).expect("布局合法");
+
+    let mut live: Vec<LiveBlock> = Vec::new();
+    for index in 0..32u8 {
+        let block = Allocator::allocate(&bump, small)
+            .expect("小块分配应当成功")
+            .cast::<u8>();
+        live.push(LiveBlock::new_(block, small, index));
+    }
+    for index in (0..live.len()).step_by(2) {
+        // SAFETY: 每个块只释放一次，且来自同一 allocator / layout。
+        unsafe { live[index].release_(&bump) };
+    }
+
+    let big_block = Allocator::allocate(&bump, big)
+        .expect("大块分配应当成功")
+        .cast::<u8>();
+    let big_live = LiveBlock::new_(big_block, big, 0xEE);
+    big_live.verify_();
+    // SAFETY: 同一 allocator / layout，且只释放一次。
+    unsafe { big_live.release_(&bump) };
+
+    let small_again = Allocator::allocate(&bump, small)
+        .expect("大页释放后小块仍可分配")
+        .cast::<u8>();
+    let small_live = LiveBlock::new_(small_again, small, 0x77);
+    small_live.verify_();
+    // SAFETY: 同一 allocator / layout，且只释放一次。
+    unsafe { small_live.release_(&bump) };
+
+    // 释放剩余仍然存活的奇数下标块。
+    for (index, block) in live.iter().enumerate() {
+        if index % 2 != 0 {
+            // SAFETY: 这些块仍然活跃，且只释放一次。
+            unsafe { block.release_(&bump) };
+        }
+    }
+
+    assert!(
+        counters
+            .sizes()
+            .iter()
+            .any(|size| *size > PageSize::P1K.bytes()),
+        "大页应当使用独立的更大布局"
+    );
+    drop(bump);
+    assert_eq!(counters.allocs(), counters.deallocs());
+}
+
+/// 测试目标：`BigPage` 策略下句柄仍与一个指针同宽。
+/// Test goal: The handle stays one pointer wide under the `BigPage` policy.
+///
+/// - 手段 / Means: 编译期 / 运行期比较 `size_of::<BumpListAlloc<BigPage>>()` 与
+///   `size_of::<usize>()`。
+/// - 判定 / Verdict: 两者相等，说明策略标记是零大小。
+#[test]
+fn big_page_handle_is_one_pointer_() {
+    assert_eq!(
+        core::mem::size_of::<BumpListAlloc<BigPage>>(),
+        core::mem::size_of::<usize>()
+    );
+    let bump = BumpListAlloc::with_big_page(std::alloc::Global, PageSize::P2K)
+        .expect("2 KiB 页应当受支持");
+    assert_eq!(core::mem::size_of_val(&bump), core::mem::size_of::<usize>());
 }

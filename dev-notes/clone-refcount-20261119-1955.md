@@ -1,8 +1,11 @@
 # 引用计数、Clone 与共享 Core 锁位
 
-- 状态：**已实施（2026-11-19 19:55）**
-- 分支：`feat/move-safety`
-- 相关代码：[`src/state_.rs`](../src/state_.rs)、[`src/alloc_.rs`](../src/alloc_.rs)
+- 状态：**已实施（2026-11-19 19:55）**；`AllocatorClone` 契约补全与 wrapper 收窄
+  **定稿于 #1（2026-12-06，A2 + D）**
+- 分支：`feat/move-safety`（2026-11-19）；收窄改动在 `feat/stable-clone-handle`
+- 相关代码：[`src/state_.rs`](../src/state_.rs)、[`src/alloc_.rs`](../src/alloc_.rs)、
+  [`src/alloc_ref_.rs`](../src/alloc_ref_.rs)、[`src/stable_handle_.rs`](../src/stable_handle_.rs)
+- 相关 issue：[#1 `BumpListAllocRef<D>` 不应泛型转发 `AllocatorClone`](https://github.com/ljsnogard/bumplist_alloc.rs/issues/1)
 - 目标：让 `BumpListAlloc<A>` 支持 `Clone` 与 `AllocatorClone`，并把句柄引用计数与
   Core 的两把锁放进同一个 `AtomicUsize`。
 
@@ -84,7 +87,8 @@ impl<A: Allocator + Send> Drop for BumpListAlloc<A> {
 - 非最后 Drop 只减计数；
 - 最后 Drop 才执行原有 `InitPage::drop_in_place_`（归还普通页、移出 A、归还第一页）。
 
-`Clone` 的 panic 只在计数达到 `2^62 - 1`（64 位）时发生，实际不可达。
+`Clone` 的 panic 只在计数达到 `2^62 - 1`（64 位）时发生，实际不可达；该 panic 与
+`AllocatorClone` 的 no-unwind 契约之间的偏差及接受理由见「遗留偏差」一节。
 
 ## `Allocator` 与 `AllocatorClone`
 
@@ -95,25 +99,99 @@ unsafe impl<A: Allocator + Send> Allocator for BumpListAlloc<A> { ... }
 unsafe impl<A: Allocator + Send> AllocatorClone for BumpListAlloc<A> {}
 ```
 
-`AllocatorClone` 的安全契约是：clone 出来的 allocator 能释放原 allocator 分配的块。
-这里 Clone 共享同一个 arena / Core，因此该契约成立。
+`AllocatorClone`（`core::alloc`，unstable，tracking
+[#163177](https://github.com/rust-lang/rust/issues/163177)）的完整契约（**定稿于 #1**）：
+
+| # | 要求 | 本实现的满足方式 |
+| --- | --- | --- |
+| C1 | clone 后两个 allocator **等价**：任一方能释放另一方分配的块，块在等价关系下保持有效 | `Clone` 只增加同一 Core 的引用计数，clone 与原句柄共享同一 arena |
+| C2 | move / drop 等可变访问不得让 clone 的已分配块失效 | `Drop` 只在最后一个句柄时释放 Page；移动只移动指针 |
+| C3 | clone 过程中不得 unwind（与 allocate / deallocate 的 no-unwind 同规格） | 正常路径不 panic；引用计数溢出的理论偏差见下节 |
+| C4 | 类型要么显式不可 `Copy`，要么 Copy 行为与 clone 一样满足等价性 | 实现了 `Drop`，因此 `!Copy` |
+| C5 | `AllocatorClone: Allocator`，`Allocator` 的全部要求继续成立 | 分配 / 释放路径不主动 unwind |
+
+> 原文只写了「clone 出来的 allocator 能释放原 allocator 分配的块」，漏掉 C2–C4 与
+> 传递性；`clone` 共享同一 arena 时那条只是 C1 的一半，不能单独作为论证。此处已补全。
+
+`Vec::clone` **不依赖** `AllocatorClone`，只要求 `A: Allocator + Clone`
+（nightly `alloc/src/vec/mod.rs`）；`BTreeMap` / `BTreeSet` /
+`LinkedList::split_off` 等才要求 `AllocatorClone`。
 
 `&BumpListAlloc<A>` 的 `Allocator` 与 `AllocatorClone` 不再需要手写：`core` 已经提供
 
 ```rust
 impl<A: Allocator + ?Sized> Allocator for &A
+unsafe impl<A: Allocator + ?Sized> AllocatorClone for &A {}
 ```
 
-以及对应的 `AllocatorClone`。一旦 `BumpListAlloc` 自身实现 `Allocator`，显式给
-`&BumpListAlloc` 写 impl 会与其冲突，因此删除了旧的两个引用 impl。对使用者而言
-`&BumpListAlloc` 仍然是 allocator，只是来源变成 core 的通用 impl。
+一旦 `BumpListAlloc` 自身实现 `Allocator`，显式给 `&BumpListAlloc` 写 impl 会与其
+冲突，因此删除了旧的两个引用 impl。对使用者而言 `&BumpListAlloc` 仍然是 allocator，
+只是来源变成 core 的通用 impl。
 
 这样一来：
 
 - `Vec<T, BumpListAlloc<A>>` 可以使用拥有型句柄；
-- `Vec::clone` 通过 `AllocatorClone` 克隆句柄，在同一 arena 中分配新缓冲区；
+- `Vec<T, BumpListAlloc<A>>::clone` 通过 `Allocator + Clone` 克隆句柄，在同一 arena
+  中分配新缓冲区；
 - `Vec<T, &BumpListAlloc<A>>` 的借用期语义保持不变；
-- `BumpListAllocRef` 仍然服务于 `Arc` / `Rc` / `Box` 等外部 `Deref` 句柄的 trait 转发。
+- `Arc<BumpListAlloc<A>>` / `Rc<BumpListAlloc<A>>` 的 `Allocator` /
+  `AllocatorClone` 由 std 直接提供（`alloc/src/rcs/arc.rs`、`rcs/rc.rs`）；
+- `BumpListAllocRef` 的用途是转发 `denco_arena` 的 arena trait，以及把 `Box` 等
+  稳定 `Deref` 句柄适配成显式 allocator 类型——不是「让 `Arc` / `Rc` 能当
+  allocator」。
+
+## wrapper 的 `AllocatorClone` 收窄（定稿于 #1，A2）
+
+原实现是：
+
+```rust
+unsafe impl<D, S, A> AllocatorClone for BumpListAllocRef<D, S, A>
+where D: Clone + Deref<Target = BumpListAlloc<S, A>>, ... {}
+```
+
+`new` 是安全函数，`D: Clone` 是下游可以任意实现的安全 trait，crate 无法强制
+「clone 指向同一个 arena」。下游安全代码可以让 `D::clone` 新建独立 arena，再借
+`BTreeMap` / `LinkedList::split_off` 在**不含用户 `unsafe`** 的情况下触发
+use-after-free（#1 §1.3 附 Miri 复现）。因此该 `unsafe impl` 本身不健全，问题不在
+`BumpListAlloc` 自身（它合规且保留 `AllocatorClone`）。
+
+A2 定稿：新增本地 marker trait `TrStableCloneHandle`（见
+[`src/stable_handle_.rs`](../src/stable_handle_.rs)）：
+
+```rust
+/// # Safety
+/// 1. `D::deref` 始终返回同一个 `BumpListAlloc`；
+/// 2. `D::clone` 返回指向同一 arena 的句柄，且不使原 arena 的块失效；
+/// 3. `Clone` 不得 unwind。
+pub unsafe trait TrStableCloneHandle<S, A>: Clone + Deref<Target = BumpListAlloc<S, A>>
+where S: FreeListStrategy, A: Allocator + Send {}
+
+unsafe impl<S, A> TrStableCloneHandle<S, A> for &BumpListAlloc<S, A> { ... }
+unsafe impl<S, A> TrStableCloneHandle<S, A> for Arc<BumpListAlloc<S, A>> { ... }
+unsafe impl<S, A> TrStableCloneHandle<S, A> for Rc<BumpListAlloc<S, A>> { ... }
+```
+
+包装的 `AllocatorClone` 收窄为 `D: TrStableCloneHandle<S, A>`，并去掉多余的
+`A: AllocatorClone` bound（`Allocator` impl 与 backing allocator 都不需要它）。
+`BumpListAllocRef<Fresh>`（`Fresh::clone` 新建 arena）现在在**编译期**被拒绝；
+`compile_fail` doctest 固定了该行为，手工验证旧代码（`main`）下同一代码可以编译。
+
+## 遗留偏差：引用计数溢出与 no-unwind（定稿于 #1，D1）
+
+`AllocatorClone` 的 C3 要求 clone 不得 unwind，而 `CoreState::clone_ref_` 在引用计数
+达到低位掩码上限时 `panic!`（`src/state_.rs`）。两个候选：
+
+a) 用 `core::intrinsics::abort()` 改成 abort，并把 `Clone` 文档的 `# Panics` 改成
+   `# Aborts`。代价是新增 `#![feature(core_intrinsics)]`，扩大本 crate 使用的未稳定
+   API 面。
+b) 保留 `panic!`，在 `Clone` 文档与 `AllocatorClone` 的 SAFETY 注释中明确记录这是
+   唯一理论偏差。
+
+**定稿选 b**：64 位平台需要约 `2^62` 个同时存活的句柄才能触达（32 位约 `2^30` 次
+`mem::forget(clone)` 的病态程序），std 的 `Arc::clone` 在同类溢出下直接 abort
+（`alloc/src/rcs/arc.rs`，注释明确说这种程序极度病态）。为一条实际不可达的路径新增
+内部 feature 不划算，记录偏差即可；若将来 `core::intrinsics` 之外的稳定 abort API
+可用，可再零成本切换。
 
 ## 并发与锁
 
@@ -131,7 +209,14 @@ impl<A: Allocator + ?Sized> Allocator for &A
 - `allocator_is_clone_and_allocator_clone`：编译期断言 `Clone + AllocatorClone`；
 - `cloned_handles_share_arena`：Clone 不申请 Page，clone 与原句柄可互相释放块；
 - `owned_allocator_supports_vec_clone`：`Vec<T, BumpListAlloc>` 与 `Vec::clone`；
-- `concurrent_clones_keep_arena_alive`：多线程并发 clone + 拥有型 `Vec`。
+- `concurrent_clones_keep_arena_alive`：多线程并发 clone + 拥有型 `Vec`；
+- `tests/stable_handle_.rs::trusted_handles_satisfy_allocator_clone_`：三种受信任
+  句柄与包装的 `AllocatorClone` / `TrStableCloneHandle` 编译期断言；
+- `tests/stable_handle_.rs::{borrowed,arc,rc}_handle_supports_vec_and_btreemap_`：
+  三种句柄作为 `Vec` / `BTreeMap` allocator 的 `new_in` / insert / clone / drop；
+- `TrStableCloneHandle` 的 `compile_fail` doctest：`Fresh`（`Clone` 新建 arena）不能
+  让 `BumpListAllocRef<Fresh>` 满足 `AllocatorClone`（旧代码可编译，新代码编译失败）。
 
-全部测试、Miri（`-Zmiri-strict-provenance`）与 clippy 通过。详见
+全部测试、`cargo test --features std`、`cargo test --doc`、`cargo clippy --all-targets`、
+Miri（`-Zmiri-strict-provenance`）与 `format_use_imports.py --check` 通过。详见
 [`init-page-20261119-1920.md`](init-page-20261119-1920.md) 了解第一页布局与析构顺序。

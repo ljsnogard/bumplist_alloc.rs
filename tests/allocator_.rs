@@ -74,13 +74,12 @@ fn zero_sized_allocation_does_not_create_page() {
     assert_eq!(counters.allocs(), counters.deallocs());
 }
 
-/// 测试目标：未开启 `big_page` 时，超过页可容纳空间的请求返回 `AllocError`，且不追加
-/// Page。
-/// Test goal: Without `big_page`, an oversized request returns `AllocError` and appends
-/// no page.
+/// 测试目标：默认策略（未选择 `BigPage`）下，超过页可容纳空间的请求返回
+/// `AllocError`，且不追加 Page。
+/// Test goal: Under the default policy (no `BigPage`), an oversized request returns
+/// `AllocError` and appends no page.
 /// - 手段 / Method: 1 KiB 页上直接分配 8 KiB，并用 `Vec::try_reserve` 触发扩容失败。
 /// - 判定 / Assertion: 两次尝试都返回错误；计数分配器的申请次数与构造后相同。
-#[cfg(not(feature = "big_page"))]
 #[test]
 fn fixed_page_size_limits_allocation() {
     let (alloc, counters) = CountingAlloc::new();
@@ -198,9 +197,9 @@ fn cloned_handles_share_arena() {
 }
 
 /// 测试目标：`BumpListAlloc` 作为拥有型 `Vec` allocator 可用，且 `Vec::clone` 通过
-/// `AllocatorClone` 共享同一 arena。
-/// Test goal: `BumpListAlloc` works as an owned `Vec` allocator, and `Vec::clone` shares
-/// the same arena through `AllocatorClone`.
+/// `Allocator + Clone` 克隆句柄、在同一 arena 中分配新缓冲区。
+/// Test goal: `BumpListAlloc` works as an owned `Vec` allocator; `Vec::clone` only
+/// requires `Allocator + Clone` and clones the handle to allocate in the same arena.
 /// - 手段 / Method: 用 `Vec<u32, TestBump>` 写入数据并 clone；先 drop 原 Vec，再 drop
 ///   clone。
 /// - 判定 / Assertion: 两份数据一致；drop 原 Vec 时第一页仍存活；全部 drop 后 Page

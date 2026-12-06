@@ -149,8 +149,7 @@ pub(crate) const PREV_UNKNOWN: CellIndex = CellIndex::MAX;
 ///
 /// 字段按大小降序手动布置：`links_`（2 个指针）、`state_`（8 字节）、`free_`
 /// （8 字节）、`owner_`（指向非泛型 [`BumpListCore`] 的 owner 指针，低 1 位兼作页锁；
-/// 开启 `big_page` 时次低位标记大页）。64 位下 40 字节、32 位下 28 字节，分别占 5/7
-/// 个 cell。
+/// 次低位保留为大页标记）。64 位下 40 字节、32 位下 28 字节，分别占 5/7 个 cell。
 ///
 /// `links_` 由 `BumpListCore` 的链表锁保护，`state_` / `free_` 由页锁保护。owner 指针
 /// 指向创建本页的 `BumpListCore`；它的最低位一定是 0（Core 至少按指针宽度对齐），因此
@@ -171,17 +170,11 @@ pub(crate) struct Page {
 /// owner 指针的最低有效位：页锁占用标记。
 const LOCK_BIT: usize = 1;
 
-/// owner 指针的次低位：大页标记；仅在 `big_page` 特性开启时使用。
-#[cfg(feature = "big_page")]
+/// owner 指针的次低位：大页标记；始终保留，只有大页初始化时才置位。
 pub(crate) const LARGE_BIT: usize = 1 << 1;
 
 /// 从 owner 指针中剥离所有标记位。
-#[cfg(feature = "big_page")]
 const PAGE_TAG_MASK: usize = LOCK_BIT | LARGE_BIT;
-
-/// 未开启大页特性时，owner 指针只有页锁一位标记。
-#[cfg(not(feature = "big_page"))]
-const PAGE_TAG_MASK: usize = LOCK_BIT;
 
 const _: () = assert!(mem::size_of::<PageState>() == 8);
 const _: () = assert!(mem::size_of::<PageLinks>() == 2 * PTR);
@@ -388,7 +381,6 @@ impl Page {
     /// 本页是否为大页（`owner_` 的 [`LARGE_BIT`]）。
     ///
     /// kind 在 `Page` 初始化后不再变化，因此不需要页锁。
-    #[cfg(feature = "big_page")]
     #[inline]
     pub(crate) fn is_large_(&self) -> bool {
         self.owner_.load(Ordering::Acquire).addr() & LARGE_BIT != 0
@@ -403,7 +395,6 @@ impl Page {
     /// # Safety
     ///
     /// 调用方必须独占本页且尚未挂链；`header_cell + 1` 必须落在页内。
-    #[cfg(feature = "big_page")]
     pub(crate) unsafe fn init_single_block_(&self, page: NonNull<Page>, header_cell: CellIndex) {
         let header = Self::header_at_(page, header_cell);
         // SAFETY: 调用方保证 header_cell 落在页内且独占访问。

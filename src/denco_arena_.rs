@@ -29,7 +29,7 @@ use core::{
 
 use abs_denco::de::{TrArena, TrArenaBytes};
 
-use crate::{Box, BumpListAlloc, FreeListStrategy};
+use crate::{AllocStrategy, Box, BumpListAlloc};
 
 /// `TrArena` 分配失败。
 ///
@@ -49,7 +49,7 @@ impl Error for BumpListArenaError {}
 
 impl<'alloc, S, A> TrArena<'alloc> for BumpListAlloc<S, A>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     type Error = BumpListArenaError;
@@ -92,7 +92,7 @@ where
 
 impl<'alloc, S, A> TrArenaBytes<'alloc> for BumpListAlloc<S, A>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     type AllocBytesAsync<'f>

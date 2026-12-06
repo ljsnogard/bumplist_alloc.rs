@@ -1,24 +1,33 @@
 //! 把「稳定 `Deref<Target = BumpListAlloc>` 的句柄」适配成 [`Allocator`]。
 //!
-//! [`BumpListAlloc`] 本身现在只是一个指向堆上第一页的指针，可以安全移动，并且同时为
-//! 按值句柄与共享引用实现 [`Allocator`]（`&BumpListAlloc` 由 core 的 `&A` 通用 impl
-//! 覆盖）。`Arc<BumpListAlloc, _>` / `Rc<...>` / `Box<...>` 拥有稳定的目标地址，却不能
-//! 直接实现本 crate 需要的 `AllocatorClone` / denco arena trait 转发：`AllocatorClone`
-//! 是 core 的 trait，而 `Arc` / `Rc` / `Box` 都不是本 crate 的本地类型，孤儿规则不允许
-//! 为它们写 impl。
+//! [`BumpListAlloc`] 自身已经为按值句柄实现 [`Allocator`] 与 [`AllocatorClone`]；
+//! `&BumpListAlloc` 的 `Allocator` 由 core 的 `&A` 通用 impl 覆盖；
+//! `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>` 的 `Allocator` 与 `AllocatorClone` 由
+//! std 的 `alloc` 侧直接提供。这些场景都不需要本模块转发。
 //!
-//! [`BumpListAllocRef`] 是本地 newtype：它只转发 [`Allocator`] / [`AllocatorClone`]，
-//! 在 `denco_arena` 特性下再转发 `TrArena` / `TrArenaBytes` / `TrAllocSource`。
-//! 它不是新的 arena，也没有新的页管理；真正的分配仍然由内部的 [`BumpListAlloc`] 完成。
+//! [`BumpListAllocRef`] 的真正用途是转发**本 crate 自己需要的 trait**：`denco_arena`
+//! 特性下的 `TrArena` / `TrArenaBytes` / `TrAllocSource`，以及把 `Box` 等没有
+//! `AllocatorClone` 的稳定 `Deref` 句柄投影成显式 allocator 类型。它不是新的 arena，
+//! 也没有新的页管理；真正的分配仍然由内部的 [`BumpListAlloc`] 完成。
+//!
+//! # `AllocatorClone` 的约束
+//!
+//! [`AllocatorClone`] 是 core 的 unsafe trait：要求 clone 出来的两个 allocator 仍
+//! **等价**，任一方 move / drop 不得让对方的块失效，clone 不得 unwind，且类型不可
+//! `Copy`。包装的 `Clone` 只是转发 `D::clone`，而 `D: Clone` 是下游可以任意实现的
+//! 安全 trait，crate 无法检查它是否仍指向同一个 arena。因此
+//! `BumpListAllocRef<D, S, A>` **只在** `D: TrStableCloneHandle<S, A>` 时实现
+//! [`AllocatorClone`]：crate 内建 `&BumpListAlloc` / `Arc<BumpListAlloc>` /
+//! `Rc<BumpListAlloc>` 三种受信任句柄，自定义句柄必须自行 `unsafe impl`。
 //!
 //! # `alloc_ref_`: a local adapter for stable `Deref` handles
 //!
-//! `BumpListAlloc` is now a movable pointer to its heap-allocated first page and
-//! implements `Allocator` for both the owned handle and `&BumpListAlloc` (the latter via
-//! core's blanket `&A` impl). `Arc` / `Rc` / `Box` own a stable target but are foreign
-//! types, so the orphan rule forbids implementing `AllocatorClone` / the denco arena
-//! forwarding traits for them directly. `BumpListAllocRef` is the local newtype that
-//! forwards those traits.
+//! `BumpListAlloc` itself implements `Allocator` / `AllocatorClone`; `&BumpListAlloc`
+//! gets `Allocator` from core's blanket `&A` impl, and `Arc` / `Rc` get both traits
+//! from std. `BumpListAllocRef` exists to forward this crate's own traits (the denco
+//! arena traits under `denco_arena`, and explicit allocator typing for `Box`-like
+//! handles). Its `AllocatorClone` impl is gated on `D: TrStableCloneHandle`, because
+//! `D: Clone` alone is a safe trait that cannot promise clone equivalence.
 
 use alloc::alloc::Global;
 use core::{
@@ -29,9 +38,10 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{BumpListAlloc, FreeListStrategy, NoFreeList};
+use crate::{AllocStrategy, BumpListAlloc, NoFreeList, TrStableCloneHandle};
 
-/// 把稳定 `Deref` 句柄适配成 [`Allocator`] / [`AllocatorClone`] 的薄包装。
+/// 把稳定 `Deref` 句柄适配成 [`Allocator`]（受信任句柄下还有 [`AllocatorClone`]）的
+/// 薄包装。
 ///
 /// 典型用法是拥有 per-request / per-session arena：
 ///
@@ -42,11 +52,18 @@ use crate::{BumpListAlloc, FreeListStrategy, NoFreeList};
 ///     Headers::new_in(handle.clone());
 /// ```
 ///
-/// 包装本身不分配、不持有 Page；它只是把 `&*arena` 的 [`Allocator`] 实现投影到
-/// 句柄类型上。`Clone` 克隆的是句柄，不是 arena；所有克隆共享同一个
-/// [`BumpListAlloc`]。`BumpListAlloc` 自身已经可以安全移动，因此普通的 `&arena`
-/// 通常不需要再包一层；`BumpListAllocRef` 主要服务于 `Arc` / `Rc` / `Box` 这类
-/// 需要转发 `Allocator` 的外部句柄。
+/// 包装本身不分配、不持有 Page；它只是把句柄 `Deref` 目标上的 [`Allocator`] 实现
+/// 投影到包装类型上，因此 [`Allocator`] 的实现只要求
+/// `D: Deref<Target = BumpListAlloc>`，**不依赖** `Deref` 的稳定性：每次调用都借用
+/// `self.inner_`，目标在调用期间由 `&self` 的借期保证有效，释放则由块头反查 Page
+/// owner，不依赖具体是哪一个句柄。`Clone` 克隆的是句柄，不是 arena。
+///
+/// 当且仅当 `D: TrStableCloneHandle`（crate 内建 `&BumpListAlloc` /
+/// `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>`）时，包装还实现 [`AllocatorClone`]：
+/// 这是 `AllocatorClone` 对「clone 后仍等价、move / drop 不失效、clone 不 unwind」
+/// 的 unsafe 要求。`BumpListAlloc` 自身可以安全移动，因此普通的 `&arena` /
+/// `Arc<arena>` / `Rc<arena>` 通常不需要再包一层；本类型主要服务于 `denco_arena`
+/// 的 trait 转发与 `Box` 这类需要显式 allocator 类型的场景。
 ///
 /// # Examples
 ///
@@ -63,7 +80,7 @@ use crate::{BumpListAlloc, FreeListStrategy, NoFreeList};
 pub struct BumpListAllocRef<D, S = NoFreeList, A = Global>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     inner_: D,
@@ -74,14 +91,17 @@ where
 impl<D, S, A> BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     /// 由 `Deref<Target = BumpListAlloc>` 句柄构造。
     ///
-    /// 安全性由句柄类型保证：`D` 的 `Deref` 必须始终交出同一个 `BumpListAlloc`。
-    /// `BumpListAlloc` 自身已经可以安全移动，因此不再要求目标地址绝对固定；但
-    /// `D: Clone` 仍应克隆出指向同一 arena 的句柄，而不是复制出一份独立的 arena。
+    /// 本函数是安全的：[`Allocator`] 实现只在每次调用时借用 `self.inner_` 的
+    /// `Deref` 目标，不要求目标地址固定，也不依赖 `Deref` 的稳定性（目标在调用期间
+    /// 由 `&self` 借用保证有效）。只有需要 [`AllocatorClone`] 时才有额外的 unsafe
+    /// 契约：`D` 必须实现 [`TrStableCloneHandle`]，即 `Deref` 稳定、`Clone` 返回指向
+    /// 同一 arena 的句柄且不 unwind。`Box` 等只需 [`Allocator`] 的句柄无需关心该
+    /// 契约。
     pub const fn new(inner: D) -> Self {
         BumpListAllocRef {
             inner_: inner,
@@ -105,7 +125,7 @@ where
 impl<D, S, A> Clone for BumpListAllocRef<D, S, A>
 where
     D: Clone + Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn clone(&self) -> Self {
@@ -120,7 +140,7 @@ where
 impl<D, S, A> Deref for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     type Target = D::Target;
@@ -133,7 +153,7 @@ where
 impl<D, S, A> fmt::Debug for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>> + fmt::Debug,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,7 +169,7 @@ where
 unsafe impl<D, S, A> Allocator for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -164,13 +184,17 @@ where
     }
 }
 
-// SAFETY: `D: Clone` 的克隆必须指向同一个 arena（见 `new` 的说明）；
-// 克隆出来的包装共享同一个底层 arena，因此任意 clone 都能释放另一 clone 分配的块。
+// SAFETY: `D: TrStableCloneHandle<S, A>` 的 unsafe 契约保证：① `D::deref` 始终交出
+// 同一个 `BumpListAlloc`；② `D::clone` 返回指向同一 arena 的句柄、不复制 / 新建
+// arena，也不因此让原 arena 的块失效；③ `Clone` 不 unwind。于是 clone 出来的包装与
+// 原包装共享同一 arena、互相等价（C1：任一方可释放另一方分配的块）；包装 Drop 只
+// 减少共享 Core 的引用计数，只在最后一个句柄时才释放 Page（C2）；包装的 `Clone` 只
+// 转发 `D::clone`，不额外 panic（C3）；包装未实现 `Copy`（C4）。
 unsafe impl<D, S, A> AllocatorClone for BumpListAllocRef<D, S, A>
 where
-    D: Clone + Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
-    A: AllocatorClone + Send,
+    D: TrStableCloneHandle<S, A>,
+    S: AllocStrategy,
+    A: Allocator + Send,
 {
 }
 
@@ -182,12 +206,12 @@ mod denco_impls_ {
     use core::{alloc::Allocator, ops::Deref};
 
     use super::BumpListAllocRef;
-    use crate::{BumpListAlloc, FreeListStrategy};
+    use crate::{AllocStrategy, BumpListAlloc};
 
     impl<'alloc, D, S, A> TrArena<'alloc> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         type Error = <BumpListAlloc<S, A> as TrArena<'alloc>>::Error;
@@ -218,7 +242,7 @@ mod denco_impls_ {
     impl<'alloc, D, S, A> TrArenaBytes<'alloc> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         type AllocBytesAsync<'a>
@@ -240,7 +264,7 @@ mod denco_impls_ {
     impl<'alloc, D, S, A> TrAllocSource<'alloc, BumpListAllocRef<D, S, A>> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Clone + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         fn alloc_from(arena: &'alloc BumpListAllocRef<D, S, A>) -> Self {
