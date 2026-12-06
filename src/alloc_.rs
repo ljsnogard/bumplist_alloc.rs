@@ -10,6 +10,7 @@ use core::{
     mem,
     num::NonZero,
     ptr::NonNull,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
 use crate::big_page_::{BigGeometry, BigPage, BigPageHeader};
@@ -17,7 +18,7 @@ use crate::{
     error_::BumpListAllocError,
     free_list_::{AllocStrategy, FreeListConfig, FreeListMode, FreeListStrategy, NoFreeList},
     init_page_::InitPage,
-    page_::{CellIndex, Page, needed_span_},
+    page_::{CLEANING, CellIndex, Page, UNLINKING, needed_span_},
     page_index_::{INDEX_NONE, PAGE_CLASSES, PageIndex, class_of_},
     page_size_::PageSize,
     state_::{CoreLockGuard, CoreState},
@@ -106,6 +107,27 @@ pub(crate) struct BumpListCore {
     big_: UnsafeCell<PageList>,
     /// 低位引用计数；最高两位分别是 list / backing lock 标记。
     state_: CoreState,
+    /// tail 的原子提示：快路径只读它、不取 list lock；只在 list lock 下更新。
+    ///
+    /// 读侧用 `SeqCst`，与 [`BumpListCore::active_`] 的计数一起构成
+    /// Dekker 排除：drain 检查到 `active_ == 0` 时，任何「读到旧 tail 提示」的快路径
+    /// 读者都已经退出，因此 pending 页可以安全归还。
+    tail_hint_: AtomicPtr<Page>,
+    /// 已进入 allocator、还可能访问 Page / pending / tail_hint 的**分配**操作数。
+    ///
+    /// 只有会读 `tail_hint_` 的分配入口计入：它们可能持有已摘链的 Page 指针，
+    /// pending 的归还要等 `active_ == 0`。释放路径不计数，它在页锁内串行化，
+    /// 并由清理时先取链表锁来排除竞争。
+    active_: AtomicUsize,
+    /// 已摘链、等待 `active_ == 0` 时归还的空页链表；由 list lock 保护。
+    ///
+    /// 复用 `Page.links_.next_` 串链；这些页的 `used_` 都是 [`UNLINKING`]，不可从
+    /// `tail_hint_` 或主链表再次到达。
+    pending_: UnsafeCell<Option<NonNull<Page>>>,
+    /// pending 链表的尾（最旧页）；由 list lock 保护，归还时从尾部取。
+    pending_tail_: UnsafeCell<Option<NonNull<Page>>>,
+    /// pending 页数；修改在 list lock 内完成，读取允许无锁（只用于廉价判断是否要 drain）。
+    pending_len_: AtomicUsize,
     page_size_: PageSize,
     /// free-list 的运行时配置（模式 + 选页/选块钩子）。
     free_list_: FreeListConfig,
@@ -115,6 +137,34 @@ pub(crate) struct BumpListCore {
     /// `TreeFit` 策略的全局 B 树索引（由 list lock 保护）。
     #[cfg(feature = "tree_index")]
     free_tree_: UnsafeCell<FreeTree>,
+}
+
+/// 强制抢占钩子（仅测试编译）：让快路径在「读到 tail_hint」与「抢页锁」之间停住。
+#[cfg(test)]
+pub(crate) static HINT_PAUSE_: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 快路径已经停在钩子里的标志（仅测试编译）。
+#[cfg(test)]
+pub(crate) static HINT_PAUSED_: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// [`BumpListCore::active_`] 的 RAII guard：进入时 +1，最后一次 Page 访问结束后 -1。
+///
+/// 用 guard 而不是手工配对，保证 panic / 提前 return 不会泄漏计数（否则 `active_`
+/// 永远不为 0，pending 页就再也不会被归还）。
+pub(crate) struct ActiveGuard<'a> {
+    /// 计数所属的 Core。
+    core_: &'a BumpListCore,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        // SeqCst：与 drain 里 `active_.load(SeqCst) == 0` 的检查构成 Dekker 排除，
+        // 保证「读到旧 tail_hint」的读者一定被 drain 看到（见 issue #3 的 §1.1）。
+        let previous = self.core_.active_.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0, "active 计数下溢");
+    }
 }
 
 impl BumpListCore {
@@ -136,6 +186,11 @@ impl BumpListCore {
             inner_: UnsafeCell::new(PageList::with_root_(root_page)),
             big_: UnsafeCell::new(PageList::empty_()),
             state_: CoreState::new(),
+            tail_hint_: AtomicPtr::new(root_page.as_ptr()),
+            active_: AtomicUsize::new(0),
+            pending_: UnsafeCell::new(Option::None),
+            pending_tail_: UnsafeCell::new(Option::None),
+            pending_len_: AtomicUsize::new(0),
             page_size_: page_size,
             free_list_: free_list,
             index_: index,
@@ -155,6 +210,14 @@ impl BumpListCore {
     /// free-list 的实现模式。
     pub(crate) fn free_list_mode_(&self) -> FreeListMode {
         self.free_list_.mode_
+    }
+
+    /// 当前实例是否启用锁自由 bump 快路径（`used_` 原子 CAS）。
+    ///
+    /// 只对 `NoFreeList`（free-list 关闭）且未启用大页的实例开启；其它模式保持
+    /// 链表锁 + 页锁的原有语义，避免把 free-list 的块头合并 / 大页回收混进来。
+    pub(crate) fn lock_free_bump_enabled_(&self) -> bool {
+        self.free_list_.mode_ == FreeListMode::Off && !self.free_list_.big_page_
     }
 
     /// 当前实例是否启用大页策略。
@@ -241,9 +304,143 @@ impl BumpListCore {
         }
     }
 
+    /// 进入 active 计数，返回 RAII guard。
+    ///
+    /// 必须在第一次可能访问 `tail_hint_` / Page 之前调用；退出（guard Drop）发生在
+    /// 最后一次 Page 访问之后。
+    pub(crate) fn active_enter_(&self) -> ActiveGuard<'_> {
+        self.active_.fetch_add(1, Ordering::SeqCst);
+        ActiveGuard { core_: self }
+    }
+
+    /// 把已摘链的空页压入 pending 链表。
+    ///
+    /// 调用方必须持有链表锁，且 `page` 已经标记为 [`UNLINKING`]（不可再被分配）。
+    fn push_pending_(&self, page: NonNull<Page>) {
+        // SAFETY: 调用方持有链表锁；page 已摘链，links_ 没有并发写。
+        let head = unsafe { &mut *self.pending_.get() };
+        // SAFETY: 三个 UnsafeCell 字段互不重叠，且都在链表锁保护下。
+        let tail = unsafe { &mut *self.pending_tail_.get() };
+        let len = &self.pending_len_;
+        // SAFETY: page 已摘链，links_ 由链表锁保护；pending 链复用 links_。
+        unsafe {
+            page.as_ref().set_prev_(Option::None);
+            page.as_ref().set_next_(*head);
+        }
+        match *head {
+            // SAFETY: 旧头在 pending 链上，链表锁保护 links_。
+            Option::Some(old_head) => unsafe { old_head.as_ref().set_prev_(Option::Some(page)) },
+            Option::None => *tail = Option::Some(page),
+        }
+        *head = Option::Some(page);
+        len.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 从 pending 链头取最新页（用于复用）；调用方持有链表锁。
+    fn detach_pending_newest_(&self) -> Option<NonNull<Page>> {
+        // SAFETY: 调用方持有链表锁。
+        let head = unsafe { &mut *self.pending_.get() };
+        let page = (*head)?;
+        // SAFETY: page 在 pending 链上；链表锁保护 links_。
+        let next = unsafe { page.as_ref().next_() };
+        *head = next;
+        match next {
+            // SAFETY: 新头在 pending 链上，链表锁保护 links_。
+            Option::Some(next_page) => unsafe { next_page.as_ref().set_prev_(Option::None) },
+            // SAFETY: 链表已空，尾也要清空。
+            Option::None => unsafe { *self.pending_tail_.get() = Option::None },
+        }
+        self.pending_len_.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: 链表锁保护 links_；摘下的页不再与链相连。
+        unsafe {
+            page.as_ref().set_prev_(Option::None);
+            page.as_ref().set_next_(Option::None);
+        }
+        Option::Some(page)
+    }
+
+    /// 从 pending 链尾取最旧页（用于归还）；调用方持有链表锁。
+    fn detach_pending_oldest_(&self) -> Option<NonNull<Page>> {
+        // SAFETY: 调用方持有链表锁。
+        let tail = unsafe { &mut *self.pending_tail_.get() };
+        let page = (*tail)?;
+        // SAFETY: page 在 pending 链上；链表锁保护 links_。
+        let prev = unsafe { page.as_ref().prev_() };
+        *tail = prev;
+        match prev {
+            // SAFETY: 新尾在 pending 链上，链表锁保护 links_。
+            Option::Some(prev_page) => unsafe { prev_page.as_ref().set_next_(Option::None) },
+            // SAFETY: 链表已空，头也要清空。
+            Option::None => unsafe { *self.pending_.get() = Option::None },
+        }
+        self.pending_len_.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: 链表锁保护 links_；摘下的页不再与链相连。
+        unsafe {
+            page.as_ref().set_prev_(Option::None);
+            page.as_ref().set_next_(Option::None);
+        }
+        Option::Some(page)
+    }
+
+    /// 在持有链表锁的前提下尝试归还全部 pending 页。
+    ///
+    /// 只有 `active_ == 0` 才真正 free：此刻没有快路径读者可能还持有 pending 页指针。
+    /// free 仍在链表锁内完成，因此正在 `cleanup_empty_page_` 里解引用 Page 的线程
+    /// （它们先取链表锁）不会与本函数竞争。
+    ///
+    /// 锁序为「链表锁 → backing lock」，与析构路径一致。
+    fn take_drainable_pending_locked_(&self) -> Option<NonNull<Page>> {
+        if self.active_.load(Ordering::SeqCst) != 0 {
+            // 有读者在窗口内：把页留在 pending，等下一次页变空时再试。
+            return Option::None;
+        }
+        // 把 pending 里的空页全部串成待归还链。
+        let mut detached = Option::None;
+        while let Option::Some(page) = self.detach_pending_oldest_() {
+            // SAFETY: page 已从 pending 摘下，独占其 links_；串成待归还链。
+            unsafe {
+                page.as_ref().set_prev_(Option::None);
+                page.as_ref().set_next_(detached);
+            }
+            detached = Option::Some(page);
+        }
+        detached
+    }
+
+    /// 归还一条由 [`BumpListCore::take_drainable_pending_locked_`] 取出的链。
+    ///
+    /// 调用方在链表锁内调用，此时没有其它线程能访问这些页。
+    fn free_detached_pages_(&self, mut cursor: Option<NonNull<Page>>) {
+        while let Option::Some(page) = cursor {
+            // SAFETY: page 在待归还链上，已从 pending 摘除，不再被并发访问。
+            cursor = unsafe { page.as_ref().next_() };
+            self.dealloc_page_(page);
+        }
+    }
+
+    /// 当前 pending 页数（crate 内部 / 测试观察用）。
+    #[cfg(test)]
+    pub(crate) fn pending_len_(&self) -> usize {
+        self.pending_len_.load(Ordering::Relaxed)
+    }
+
+    /// 析构时归还全部 pending 页（独占访问，不需要链表锁）。
+    fn free_pending_exclusive_(&mut self) {
+        // SAFETY: `&mut self` 且析构路径独占；pending 链不再被并发访问。
+        let _ = self.pending_tail_.get_mut().take();
+        self.pending_len_.store(0, Ordering::Relaxed);
+        let mut cursor = core::mem::take(self.pending_.get_mut());
+        while let Option::Some(page) = cursor {
+            // SAFETY: page 在 pending 链上，独占访问。
+            cursor = unsafe { page.as_ref().next_() };
+            self.dealloc_page_(page);
+        }
+    }
+
     /// 把新页追加到 `tail` 之后，并更新 `head_` / `tail_`。
     ///
-    /// 调用方必须持有链表锁。
+    /// 调用方必须持有链表锁。普通页链表请用 [`BumpListCore::link_normal_after_`]，
+    /// 它同时同步 `tail_hint_`；大页链表用本函数，不碰普通页提示。
     fn link_after_(inner: &mut PageList, tail: Option<NonNull<Page>>, page: NonNull<Page>) {
         // SAFETY: 调用方持有链表锁；page 是新页，尚未共享。
         let page_ref = unsafe { page.as_ref() };
@@ -257,6 +454,31 @@ impl BumpListCore {
             None => inner.head_ = Some(page),
         }
         inner.tail_ = Some(page);
+    }
+
+    /// 普通页链表：挂链并同步 `tail_hint_`。
+    ///
+    /// 调用方必须持有链表锁。`SeqCst` 与 `active_` 的计数一起构成 Dekker 排除
+    /// drain 看到 `active_ == 0` 时，读到旧提示的读者都已退出。
+    fn link_normal_after_(
+        &self,
+        inner: &mut PageList,
+        tail: Option<NonNull<Page>>,
+        page: NonNull<Page>,
+    ) {
+        Self::link_after_(inner, tail, page);
+        self.tail_hint_.store(page.as_ptr(), Ordering::SeqCst);
+    }
+
+    /// 普通页链表：摘链并同步 `tail_hint_`。
+    ///
+    /// 调用方必须持有链表锁。摘链后 `tail_` 可能变化，因此无条件回写提示。
+    fn unlink_normal_(&self, inner: &mut PageList, page: NonNull<Page>) {
+        Self::unlink_(inner, page);
+        self.tail_hint_.store(
+            inner.tail_.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+            Ordering::SeqCst,
+        );
     }
 
     /// 把 Page 从链表摘下。
@@ -284,6 +506,23 @@ impl BumpListCore {
         }
     }
 
+    /// 从 pending 取一个空页复用；调用方持有链表锁。
+    ///
+    /// 返回的页已复位成空页、links 已清空，但尚未挂回主链。若没有 pending 页返回
+    /// [`None`]，由调用方向 backing 申请新页。
+    ///
+    /// 复用安全的前提：页的内存地址在 pending 期间保持不变（不会被 free 后重分配成
+    /// 另一个 Page），因此陈旧 `tail_hint` 读者即使命中本页，也只会看到复位后的
+    /// `used_`，并在页锁内与本次分配串行化，不会造成双重分配。
+    fn pop_pending_page_locked_(&self) -> Option<NonNull<Page>> {
+        let head = self.detach_pending_newest_()?;
+        // SAFETY: 页仍存活（刚从 pending 摘下），已摘链、无存活块，且处于封印状态。
+        let head_ref = unsafe { head.as_ref() };
+        // `used_` 是原子的，陈旧读者拿着的是旧值，CAS 会失败；直接复位。
+        unsafe { head_ref.reset_sealed_() };
+        Option::Some(head)
+    }
+
     /// 在链表锁内创建新页、完成本次分配并挂到 `tail` 之后。
     fn create_page_and_alloc_locked_(
         &self,
@@ -291,21 +530,47 @@ impl BumpListCore {
         tail: Option<NonNull<Page>>,
         layout: Layout,
     ) -> Result<NonNull<u8>, AllocError> {
-        let page = self.create_page_()?;
-        // SAFETY: page 刚创建、尚未挂链，独占访问。
+        // 慢路径优先复用 pending 里的空页，而不是向 backing 要新页。
+        let reused = if self.lock_free_bump_enabled_() {
+            self.pop_pending_page_locked_()
+        } else {
+            Option::None
+        };
+        let page = match reused {
+            Option::Some(page) => page,
+            Option::None => self.create_page_()?,
+        };
+        // SAFETY: page 有效（新建且独占，或刚从 pending 摘下）。
         let page_ref = unsafe { page.as_ref() };
         let tracked = self.free_list_.mode_.uses_free_chain();
-        let ptr = if tracked {
+        // 复用页可能仍被快路径读者的陈旧 tail_hint 指向，因此用 CAS 预约；
+        // 新建页尚未共享，可以无锁独占分配。
+        let ptr = if reused.is_some() {
+            self.allocate_on_page_cas_(page, layout)
+        } else if tracked {
             page_ref.try_alloc_tracked_(page, layout, true)
         } else {
             // SAFETY: page 刚创建、尚未挂链，独占访问。
             unsafe { page_ref.try_alloc_locked_(page, layout) }
         };
         let Some(ptr) = ptr else {
-            self.dealloc_page_(page);
+            if reused.is_some() {
+                // 理论上不可达（`fits_page_` 已保证布局能放进普通页）；把页还给 pending，
+                // 不能 free：陈旧 tail_hint 读者可能仍持有本页指针。
+                // 复位后 used_ == 0（除非有陈旧读者抢先分配，那就不归还）。
+                let used = unsafe { page_ref.used_atomic_() };
+                if used != UNLINKING
+                    && unsafe { page_ref.returned_atomic_() } == used
+                    && unsafe { page_ref.seal_if_empty_(used) }
+                {
+                    self.push_pending_(page);
+                }
+            } else {
+                self.dealloc_page_(page);
+            }
             return Err(AllocError);
         };
-        Self::link_after_(inner, tail, page);
+        self.link_normal_after_(inner, tail, page);
         Ok(ptr)
     }
 
@@ -1042,10 +1307,18 @@ impl BumpListCore {
     }
 
     /// 分配主路径。
+    ///
+    /// `NoFreeList`（无大页）下，从第一次可能访问 Page 之前计入 `active_`，
+    /// 直到本函数返回：这样 pending 的 free 不会发生在读者还可能持有旧 Page 指针时。
     pub(crate) fn allocate_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
             return Self::zero_sized_(layout.align());
         }
+        let _active = if self.lock_free_bump_enabled_() {
+            Option::Some(self.active_enter_())
+        } else {
+            Option::None
+        };
         if !self.fits_page_(layout) {
             return if self.big_page_enabled_() {
                 self.allocate_big_(layout)
@@ -1059,8 +1332,78 @@ impl BumpListCore {
         self.allocate_bump_(layout)
     }
 
-    /// 在 tail 页 bump；tail 放不下时进入「回填旧页 / 开新页」慢路径。
+    /// 在 tail 页 bump：快路径用 `used_` CAS，失败时回退持有链表锁的慢路径。
     fn allocate_bump_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if self.lock_free_bump_enabled_()
+            && let Option::Some(ptr) = self.allocate_bump_cas_(layout)
+        {
+            return Ok(Self::slice_(ptr, layout.size()));
+        }
+        self.allocate_bump_locked_(layout)
+    }
+
+    /// 默认 `NoFreeList` 的快路径：只读 `tail_hint`，用 `used_` 的 CAS 预约 bump 空间。
+    ///
+    /// 不取页锁、不取链表锁；拿到 `UNLINKING`（空页已封印）或页满时回退慢路径。
+    ///
+    /// # Safety（由调用方保证）
+    ///
+    /// 调用方已计入 `active_`，因此提示页在本次访问期间不会被归还 backing。
+    fn allocate_bump_cas_(&self, layout: Layout) -> Option<NonNull<u8>> {
+        let hint = self.tail_hint_.load(Ordering::SeqCst);
+        let page = NonNull::new(hint)?;
+        // SAFETY: 提示页是 tail 候选；本操作已计入 active_，drain 不会在本次访问期间
+        // 把它归还 backing（pending 的 free 要求 active_ == 0）。
+        let page_ref = unsafe { page.as_ref() };
+        let _ = page_ref;
+        #[cfg(test)]
+        if HINT_PAUSE_.load(Ordering::Acquire) {
+            // 测试用：停在「拿着旧 tail 指针、尚未 CAS」的窗口里。
+            HINT_PAUSED_.store(true, Ordering::Release);
+            while HINT_PAUSE_.load(Ordering::Acquire) {
+                spin_loop();
+            }
+        }
+        self.allocate_on_page_cas_(page, layout)
+    }
+
+    /// 在指定页上用 CAS 预约并写块头。
+    ///
+    /// 限次重试：并发申请者推进 `used_` 时重新读取；页满 / 已封印 / 放不下时返回 `None`。
+    fn allocate_on_page_cas_(&self, page: NonNull<Page>, layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: 调用方保证 page 存活（已计入 active_ 或独占持有）。
+        let page_ref = unsafe { page.as_ref() };
+        let (base, cells) = unsafe { page_ref.base_cells_() };
+        let base = base as usize;
+        let cells = cells as usize;
+        for _ in 0..8 {
+            let current = unsafe { page_ref.used_atomic_() };
+            if current == UNLINKING || current as usize >= cells {
+                return Option::None;
+            }
+            // SAFETY: 只读几何，page 有效且 base/cells 已校验。
+            let (header_cell, user_off, end_cell) =
+                unsafe { Page::bump_geometry_(page, base, cells, current as usize, layout) }?;
+            // `used_` 是相对 base_ 的偏移（与 `try_alloc_locked_impl_` 一致），
+            // 所以这里存 `end_cell - base`，不是绝对 cell 下标。
+            let new_used = (end_cell - base) as CellIndex;
+            // SAFETY: page 存活；CAS 成功即预约了 [current, end_cell)。
+            if unsafe { page_ref.reserve_bump_(current, new_used) } {
+                // SAFETY: 已预约该段；`Off` 模式不需要记录物理前驱。
+                unsafe { page_ref.write_bump_header_(page, header_cell, user_off, end_cell) };
+                let base_ptr = page.cast::<u8>().as_ptr();
+                // SAFETY: user_off 由 bump_geometry_ 校验落在页内，且本线程预约了该段。
+                return Option::Some(unsafe { NonNull::new_unchecked(base_ptr.add(user_off)) });
+            }
+        }
+        Option::None
+    }
+
+    /// 持链表锁的 bump 路径：也是快路径失败后的回退。
+    fn allocate_bump_locked_(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // 空页被释放者声明 CLEANING 时，它的清理很快就会完成；先有限次重试，
+        // 避免为一个本可复用 tail 的请求白开新页。
+        let mut cleaning_retries = 0usize;
         loop {
             let list_guard = self.lock_list_();
             // SAFETY: 持有链表锁。
@@ -1085,10 +1428,15 @@ impl BumpListCore {
 
             // SAFETY: 持有页锁，页不会被摘链释放。
             let page_ref = unsafe { &*page_ptr };
-            // SAFETY: 持有页锁。
-            let ptr = if self.free_list_.mode_.uses_free_chain() {
+            // 页锁不再排除快路径，同一页上的 bump 必须统一走 CAS，否则
+            // 慢路径「读 used_ 再普通写」会与快路径的 CAS 重复预约同一段 cell。
+            let ptr = if self.lock_free_bump_enabled_() {
+                self.allocate_on_page_cas_(tail_page, layout)
+            } else if self.free_list_.mode_.uses_free_chain() {
+                // SAFETY: 持有页锁。
                 unsafe { page_ref.try_alloc_locked_tracked_(tail_page, layout, true) }
             } else {
+                // SAFETY: 持有页锁。
                 unsafe { page_ref.try_alloc_locked_(tail_page, layout) }
             };
             if let Option::Some(ptr) = ptr {
@@ -1098,10 +1446,18 @@ impl BumpListCore {
             // 空 tail 页放不下时，普通页的同大小新页也不会容纳这个请求；保持空页复用，
             // 直接返回错误，避免把唯一空 tail 变成非 tail。第一页容量更小，例外见下。
             let was_empty = unsafe { page_ref.empty_locked_() };
+            // 空页被释放者声明为 CLEANING 时，它其实马上就可复用；有限重试，避免
+            // 为一个本可放下的请求白开新页（只影响内存，不影响正确性）。
+            let cleaning = unsafe { page_ref.used_locked_() } == CLEANING;
             let root_capacity_limited = tail_page == self.root_page_
                 && (unsafe { page_ref.capacity_locked_() } as usize)
                     < needed_span_(layout) as usize;
             drop(page_guard);
+            if cleaning && cleaning_retries < 64 {
+                cleaning_retries += 1;
+                spin_loop();
+                continue;
+            }
             if was_empty && !root_capacity_limited {
                 return Err(AllocError);
             }
@@ -1160,6 +1516,10 @@ impl BumpListCore {
     /// 链表锁时用 `try_lock` 取页锁；归还路径在调用本函数前已经释放页锁，因此不会形成
     /// ABBA 死锁。未挂链的 Page（例如单元测试自己构造的 Page）不会被回收。
     pub(crate) fn cleanup_empty_page_(&self, page: NonNull<Page>) {
+        if self.lock_free_bump_enabled_() {
+            self.cleanup_empty_page_exp_(page);
+            return;
+        }
         // 默认策略短路：只有启用了大页才读取 owner tag。
         if self.big_page_enabled_() && unsafe { page.as_ref() }.is_large_() {
             self.cleanup_empty_big_page_(page);
@@ -1182,7 +1542,7 @@ impl BumpListCore {
         // SAFETY: 持有链表锁。
         let inner = unsafe { &mut *self.inner_.get() };
         let to_dealloc = if page == self.root_page_ {
-            Self::cleanup_empty_root_locked_(inner, page)
+            self.cleanup_empty_root_locked_(inner, page)
         } else {
             self.cleanup_empty_regular_locked_(inner, page, page_ref)
         };
@@ -1193,10 +1553,173 @@ impl BumpListCore {
         }
     }
 
+    /// 回收一个已被释放者封印（`used_ == UNLINKING`）的空页。
+    ///
+    /// 不取页锁：封印状态本身保证没有申请者能再预约这个页；本函数只做链表策略
+    /// （保留一个空 tail / 摘链进 pending），并在链表锁内完成 pending 的归还。
+    pub(crate) fn cleanup_empty_page_atomic_(&self, page: NonNull<Page>) {
+        let list_guard = self.lock_list_();
+        // SAFETY: page 已封印，且只可能由本线程清理；链表锁保护 links_。
+        let page_ref = unsafe { page.as_ref() };
+        // SAFETY: 持有链表锁。
+        let inner = unsafe { &mut *self.inner_.get() };
+        let to_pending = if page == self.root_page_ {
+            self.cleanup_empty_root_atomic_(inner, page, page_ref)
+        } else {
+            self.cleanup_empty_regular_atomic_(inner, page, page_ref)
+        };
+        if let Option::Some(extra) = to_pending {
+            self.push_pending_(extra);
+        }
+        let drainable = self.take_drainable_pending_locked_();
+        // 释放路径不计数，pending 的 free 仍在链表锁内完成（cleanup 先取链表锁再解引用）。
+        self.free_detached_pages_(drainable);
+        drop(list_guard);
+    }
+
+    /// 空 root 页的策略（root 保留、必要时把空 tail 摘链进 pending）。
+    ///
+    /// 调用方持有链表锁，`page`（root）已封印。
+    fn cleanup_empty_root_atomic_(
+        &self,
+        inner: &mut PageList,
+        page: NonNull<Page>,
+        page_ref: &Page,
+    ) -> Option<NonNull<Page>> {
+        if inner.tail_ == Option::Some(page) {
+            // root 就是 tail：保留并解除封印，下一次分配可直接复用。
+            // SAFETY: 已封印，独占。
+            unsafe { page_ref.reset_sealed_() };
+            return Option::None;
+        }
+        let mut to_pending = Option::None;
+        if let Option::Some(tail) = inner.tail_ {
+            // SAFETY: tail 在链表上，链表锁保证存活。
+            let tail_ref = unsafe { tail.as_ref() };
+            // 只接手「未封印且已空」的 tail；封印中的 tail 归它的释放者清理。
+            let tail_used = unsafe { tail_ref.used_atomic_() };
+            if tail_used != UNLINKING
+                && unsafe { tail_ref.returned_atomic_() } == tail_used
+                && unsafe { tail_ref.seal_if_empty_(tail_used) }
+            {
+                self.unlink_normal_(inner, tail);
+                to_pending = Option::Some(tail);
+            }
+        }
+        self.unlink_normal_(inner, page);
+        // SAFETY: root 已封印，独占；复位后可重新挂到 tail。
+        unsafe { page_ref.reset_sealed_() };
+        self.link_normal_after_(inner, inner.tail_, page);
+        to_pending
+    }
+
+    /// 空普通页的策略（保留一个空 tail，其余摘链进 pending）。
+    ///
+    /// 调用方持有链表锁，`page` 已封印。
+    fn cleanup_empty_regular_atomic_(
+        &self,
+        inner: &mut PageList,
+        page: NonNull<Page>,
+        page_ref: &Page,
+    ) -> Option<NonNull<Page>> {
+        // SAFETY: 链表锁保证 links_ 没有并发写。
+        let linked = inner.head_ == Option::Some(page)
+            || unsafe { page_ref.prev_() }.is_some()
+            || unsafe { page_ref.next_() }.is_some();
+        if !linked {
+            // 不在本 allocator 链表上的 Page（测试辅助构造）：解除封印后返回。
+            // SAFETY: 已封印，独占。
+            unsafe { page_ref.reset_sealed_() };
+            return Option::None;
+        }
+        // root 是否已经为空（未封印且 returned_ == used_）。
+        let root_empty = {
+            // SAFETY: root_page_ 始终在链表中，链表锁保证其存活。
+            let root = unsafe { self.root_page_.as_ref() };
+            let root_used = unsafe { root.used_atomic_() };
+            root_used != UNLINKING && unsafe { root.returned_atomic_() } == root_used
+        };
+        if root_empty {
+            // root 为空时不能再留下第二个空页：本页已被释放者封印，直接交 pending。
+            self.unlink_normal_(inner, page);
+            return Option::Some(page);
+        }
+        if inner.tail_ == Option::Some(page) {
+            // 已经是 tail 空页：保留并解除封印，下一次分配可复用。
+            // SAFETY: 已封印，独占。
+            unsafe { page_ref.reset_sealed_() };
+            return Option::None;
+        }
+        self.unlink_normal_(inner, page);
+        // 检查原 tail 是否为空（未封印且 returned_ == used_）。
+        let tail_is_empty = match inner.tail_ {
+            Option::Some(tail) => {
+                // SAFETY: tail 仍在链表上，链表锁保证其存活。
+                let tail_ref = unsafe { tail.as_ref() };
+                let tail_used = unsafe { tail_ref.used_atomic_() };
+                tail_used != UNLINKING && unsafe { tail_ref.returned_atomic_() } == tail_used
+            }
+            Option::None => false,
+        };
+        if tail_is_empty {
+            // 原 tail 已经是空页：本页作为多余空页交 pending（保持封印）。
+            Option::Some(page)
+        } else {
+            // 还没有空页：把本页挪到 tail 保留复用，先解除封印。
+            // SAFETY: 已封印，独占。
+            unsafe { page_ref.reset_sealed_() };
+            self.link_normal_after_(inner, inner.tail_, page);
+            Option::None
+        }
+    }
+
+    /// 锁自由 bump 路径（`NoFreeList`、无大页）的空页回收：空页先进 pending，安全点再归还。
+    ///
+    /// 安全依据：
+    ///
+    /// 1. 进入本函数前，释放最后一块的线程已在页锁内把页标成 [`CLEANING`]；其它线程
+    ///    （包括 root 变空时清理 tail 的线程）看到它非空，不会摘链或归还；
+    /// 2. 本函数在链表锁内解引用 `page` 并摘链，摘链前在页锁内把它标成
+    ///    [`UNLINKING`]；此后它只能从 pending 到达；
+    /// 3. `drain_pending_locked_` 只在 `active_ == 0` 时 free，因此没有快路径读者还能
+    ///    持有 pending 页；free 仍在链表锁内，故正在本函数内解引用 Page 的线程也被排除。
+    fn cleanup_empty_page_exp_(&self, page: NonNull<Page>) {
+        let list_guard = self.lock_list_();
+        // SAFETY: 调用方（release_page_ 的 became_empty 分支）保证 page 有效，并已在页锁内
+        // 标成 CLEANING；因此这里解引用不会踩到已被归还的 Page。
+        let page_ref = unsafe { page.as_ref() };
+        let page_guard = page_ref.lock_();
+        // 清除 CLEANING：只有释放最后一块的线程会走到这里，声明归本线程所有。
+        // SAFETY: 持有页锁。
+        unsafe { page_ref.clear_cleaning_locked_() };
+        // SAFETY: 持有页锁；清除声明后，空页的 empty_locked_ 为 true。
+        if unsafe { !page_ref.empty_locked_() } {
+            drop(page_guard);
+            return;
+        }
+        // SAFETY: 持有链表锁。
+        let inner = unsafe { &mut *self.inner_.get() };
+        let to_pending = if page == self.root_page_ {
+            self.cleanup_empty_root_locked_(inner, page)
+        } else {
+            self.cleanup_empty_regular_locked_(inner, page, page_ref)
+        };
+        drop(page_guard);
+        if let Option::Some(page) = to_pending {
+            self.push_pending_(page);
+        }
+        let drainable = self.take_drainable_pending_locked_();
+        // 释放路径不计数，pending 的 free 必须在链表锁内完成
+        // （cleanup 先取链表锁再解引用 Page）。
+        self.free_detached_pages_(drainable);
+        drop(list_guard);
+    }
+
     /// 空 root 页的处理：保留 root，必要时把旧的空 tail 摘链归还，并把 root 挪到 tail。
     ///
     /// 调用方持有链表锁与 root 页锁；返回需要归还的旧 tail（若存在）。
     fn cleanup_empty_root_locked_(
+        &self,
         inner: &mut PageList,
         page: NonNull<Page>,
     ) -> Option<NonNull<Page>> {
@@ -1210,14 +1733,19 @@ impl BumpListCore {
             let tail_guard = tail_ref.lock_();
             // SAFETY: 持有 tail 的页锁。
             let tail_empty = unsafe { tail_ref.empty_locked_() };
+            if tail_empty {
+                // SAFETY: 持有 tail 页锁；空页的 used_/returned_ 均为 0。先声明
+                // UNLINKING 再摘链，快路径就不会在摘链后预约它。
+                unsafe { tail_ref.mark_unlinking_locked_() };
+            }
             drop(tail_guard);
             if tail_empty {
-                Self::unlink_(inner, tail);
+                self.unlink_normal_(inner, tail);
                 to_dealloc = Option::Some(tail);
             }
         }
-        Self::unlink_(inner, page);
-        Self::link_after_(inner, inner.tail_, page);
+        self.unlink_normal_(inner, page);
+        self.link_normal_after_(inner, inner.tail_, page);
         to_dealloc
     }
 
@@ -1249,14 +1777,17 @@ impl BumpListCore {
             empty
         };
         if root_empty {
-            Self::unlink_(inner, page);
+            self.unlink_normal_(inner, page);
+            // SAFETY: 页已摘链，调用方仍持有其页锁（`page_ref` 的 guard 在
+            // cleanup_empty_page_exp_ 内）。先声明 UNLINKING 再交给 pending。
+            unsafe { page_ref.mark_unlinking_locked_() };
             return Option::Some(page);
         }
         if inner.tail_ == Option::Some(page) {
             // 已经是 tail 空页：保留并复用，不归还。
             return Option::None;
         }
-        Self::unlink_(inner, page);
+        self.unlink_normal_(inner, page);
         // 检查原 tail 是否为空。链表锁保证 tail 不会被摘链/释放，页锁保证状态稳定。
         let tail_is_empty = match inner.tail_ {
             Option::Some(tail) => {
@@ -1272,10 +1803,12 @@ impl BumpListCore {
         };
         if tail_is_empty {
             // 已经有一个空 tail 页；这个额外的空页归还。
+            // SAFETY: 页已摘链，调用方仍持有其页锁。
+            unsafe { page_ref.mark_unlinking_locked_() };
             Option::Some(page)
         } else {
             // 还没有空页：把这个空页挪到 tail 保留复用，避免归还唯一空页。
-            Self::link_after_(inner, inner.tail_, page);
+            self.link_normal_after_(inner, inner.tail_, page);
             Option::None
         }
     }
@@ -1292,6 +1825,9 @@ impl BumpListCore {
             inner.tail_ = Option::None;
             head
         };
+        self.tail_hint_
+            .store(core::ptr::null_mut(), Ordering::SeqCst);
+        self.free_pending_exclusive_();
         self.dealloc_normal_pages_(head, root);
         self.dealloc_big_pages_();
 
@@ -2132,6 +2668,90 @@ mod tests_ {
         fn assert_allocator_clone<T: Allocator + AllocatorClone + Clone>() {}
         assert_allocator_clone::<BumpListAlloc<NoFreeList, Global>>();
         assert_allocator_clone::<&BumpListAlloc<NoFreeList, Global>>();
+    }
+
+    /// 测试目标：慢路径优先复用 pending 缓存页，而不是向 backing 申请新页。
+    /// Test goal: The slow path reuses cached pending pages instead of allocating new
+    /// ones from the backing allocator.
+    /// - 手段 / Method: 先制造 pending 缓存，再一次性分配 512 个 16B 块（需要十多页，
+    ///   远多于缓存数），最后检查 pending 长度。
+    /// - 判定 / Assertion: 第二轮分配后 pending 归零，说明缓存页已被复用；若不复用，
+    ///   纯分配阶段不会有页变空，pending 会保持原值。
+    #[test]
+    fn slow_path_reuses_cached_pages_() {
+        let bump = BumpListAlloc::new(PageSize::P1K).expect("1 KiB 页");
+        let core = bump.core_();
+        let layout = Layout::from_size_align(16, 8).expect("布局合法");
+
+        let mut blocks = [None; 512];
+        for slot in &mut blocks {
+            *slot = Option::Some(bump.allocate(layout).expect("分配成功"));
+        }
+        let reader = core.active_enter_();
+        for block in blocks.into_iter().flatten() {
+            // SAFETY: 同一 allocator / layout，且每块只释放一次。
+            unsafe { bump.deallocate(block.cast(), layout) };
+        }
+        drop(reader);
+        let cached = core.pending_len_();
+        assert!(cached > 0, "前置条件：应有缓存页");
+
+        let mut blocks = [None; 512];
+        for slot in &mut blocks {
+            *slot = Option::Some(bump.allocate(layout).expect("分配成功"));
+        }
+        assert_eq!(
+            core.pending_len_(),
+            0,
+            "慢路径应把缓存页全部复用掉（纯分配阶段不会有新的空页）"
+        );
+    }
+
+    /// 测试目标：强制抢占下，释放路径只能在 `active_ == 0` 时归还空页；负对照开关
+    /// 打开时（模拟 CAP/时间到期立即归还）会读到已归还的 Page。
+    /// Test goal: Under forced preemption the release path may free an empty page only
+    /// when `active_ == 0`; with the negative-control switch on (immediate free) the
+    /// paused reader touches an already-freed page.
+    /// - 手段 / Method: 分配 12 个 200B 块（至少两页）；让一个线程在快路径读到
+    ///   `tail_hint` 后停住（`HINT_PAUSE_` 钩子），主线程按分配顺序释放全部块，使
+    ///   tail 页在 root 已空后被摘链；随后放开钩子让读者继续。
+    /// - 判定 / Assertion: 默认协议下读者看到 `UNLINKING` 并回退慢路径，测试正常结束；
+    ///   把 `EXPERIMENT_IMMEDIATE_FREE_` 置为 `true` 再用 ASan 跑，同一测试会报
+    ///   heap-use-after-free。本测试本身只验证「默认协议不崩、不阻塞」。
+    #[test]
+    fn forced_preemption_keeps_pending_page_alive_() {
+        use std::{sync::atomic::Ordering as StdOrdering, thread};
+
+        let bump = BumpListAlloc::new(PageSize::P1K).expect("1 KiB 页");
+        let layout = Layout::from_size_align(200, 8).expect("布局合法");
+        let mut blocks = [None; 12];
+        for slot in &mut blocks {
+            *slot = Option::Some(bump.allocate(layout).expect("分配成功"));
+        }
+
+        HINT_PAUSED_.store(false, StdOrdering::Release);
+        HINT_PAUSE_.store(true, StdOrdering::Release);
+        thread::scope(|scope| {
+            let bump = &bump;
+            let reader = scope.spawn(move || bump.allocate(layout).is_ok());
+            // 等读者停在「已拿到 tail 指针、尚未抢页锁」的窗口里。
+            let mut spins = 0u64;
+            while !HINT_PAUSED_.load(StdOrdering::Acquire) {
+                spins += 1;
+                assert!(spins < 1_000_000_000, "读者没有进入快路径窗口");
+                core::hint::spin_loop();
+            }
+            // 按分配顺序释放：root 先空、tail 页后空，tail 页会被 root 空路径摘链。
+            for slot in blocks.iter_mut() {
+                if let Option::Some(block) = slot.take() {
+                    // SAFETY: 同一 allocator / layout，且每块只释放一次。
+                    unsafe { bump.deallocate(block.cast(), layout) };
+                }
+            }
+            HINT_PAUSE_.store(false, StdOrdering::Release);
+            let allocated = reader.join().expect("读者线程不应 panic");
+            assert!(allocated, "读者应回退到慢路径并分配成功");
+        });
     }
 
     /// 测试目标：`BumpListAlloc` 及其共享引用满足 `Send + Sync`。

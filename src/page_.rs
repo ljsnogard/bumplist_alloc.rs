@@ -37,7 +37,7 @@ use core::{
     hint::spin_loop,
     mem,
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU16, Ordering},
 };
 
 use crate::{alloc_::BumpListCore, free_list_::FreeListMode, page_size_::MAX_PAGE_CELLS};
@@ -113,9 +113,38 @@ pub(crate) struct PageState {
     /// 从 `base_` 起可分配的 cell 数。
     pub(crate) cells_: CellIndex,
     /// 相对 `base_` 的当前 bump 偏移。
-    pub(crate) used_: CellIndex,
-    /// 相对 `base_` 的已归还 cell 数。
-    pub(crate) returned_: CellIndex,
+    ///
+    /// 变体 B 下由申请者用 CAS 推进、由释放者用 CAS 从当前值封印成 [`UNLINKING`]，
+    /// 因此是原子量；其它模式仍在页锁内用 Relaxed 读写。
+    pub(crate) used_: AtomicU16,
+    /// 相对 `base_` 的已归还 cell 数；释放路径用 `fetch_add` 累加。
+    pub(crate) returned_: AtomicU16,
+}
+
+impl PageState {
+    /// 读取 bump 偏移（页锁内普通访问用 Relaxed；变体 B 的快路径显式用 Acquire）。
+    #[inline]
+    pub(crate) fn used_(&self) -> CellIndex {
+        self.used_.load(Ordering::Relaxed)
+    }
+
+    /// 写入 bump 偏移（页锁内）。
+    #[inline]
+    pub(crate) fn set_used_(&self, value: CellIndex) {
+        self.used_.store(value, Ordering::Relaxed);
+    }
+
+    /// 读取已归还 cell 数。
+    #[inline]
+    pub(crate) fn returned_(&self) -> CellIndex {
+        self.returned_.load(Ordering::Relaxed)
+    }
+
+    /// 写入已归还 cell 数（页锁内）。
+    #[inline]
+    pub(crate) fn set_returned_(&self, value: CellIndex) {
+        self.returned_.store(value, Ordering::Relaxed);
+    }
 }
 
 /// Page 的 free-list 元数据；由本页的页锁保护。
@@ -145,11 +174,22 @@ pub(crate) struct PageFreeList {
 /// `prev_cell_` 的未知哨兵：bump 分配的块没有立即写入物理前驱，释放时再扫描确定。
 pub(crate) const PREV_UNKNOWN: CellIndex = CellIndex::MAX;
 
+/// `PageState.used_` 的哨兵：页已摘链、在 pending 队列中，禁止预约。
+///
+/// 只能由持有页锁的一方在**摘链之前**写入；这样快路径在页锁内读到它就会回退慢路径，
+/// 不会在已摘链的页上写块头。
+pub(crate) const UNLINKING: CellIndex = CellIndex::MAX;
+
 /// `PageState.used_` 的哨兵：最后一块刚归还、等待释放者完成空页清理。
 ///
-/// 它在「释放页锁 → 取链表锁」这段窗口内声明该页归释放者所有，`empty_locked_`
-/// 对它返回 `false`，于是别的线程（例如 root 变空时清理 tail 的线程）不会把它当
-/// 空页摘链/归还。
+/// 它在「释放页锁 → 取链表锁」这段窗口内声明该页归释放者所有：
+///
+/// - `empty_locked_` 对 `CLEANING` 返回 `false`，于是别的线程（例如 root 变空时清理
+///   tail 的线程）不会把它当空页摘链/归还；
+/// - 快路径 `try_alloc_locked_` 读到 `CLEANING`（大于 `cells_`）会放弃，回退慢路径。
+///
+/// 只有释放最后一块的线程会在 `cleanup_empty_page_` 里清除它。哨兵取值大于
+/// [`MAX_PAGE_CELLS`](crate::MAX_PAGE_CELLS)，与合法 `used_` 不会冲突。
 pub(crate) const CLEANING: CellIndex = CellIndex::MAX - 1;
 
 /// Page 头。
@@ -286,8 +326,8 @@ impl Page {
                 state_: UnsafeCell::new(PageState {
                     base_: first_cell,
                     cells_: cells as CellIndex,
-                    used_: 0,
-                    returned_: 0,
+                    used_: AtomicU16::new(0),
+                    returned_: AtomicU16::new(0),
                 }),
                 free_: UnsafeCell::new(PageFreeList {
                     free_head_: 0,
@@ -416,7 +456,7 @@ impl Page {
             let state = &mut *self.state_.get();
             debug_assert_eq!(state.base_, header_cell);
             debug_assert_eq!(state.cells_, 1);
-            state.used_ = 1;
+            state.set_used_(1);
             let free = &mut *self.free_.get();
             free.free_head_ = 0;
             free.free_max_ = 0;
@@ -555,7 +595,7 @@ impl Page {
     ///
     /// 调用方持有页锁；`page` 有效，`base_cell + cells <= MAX_PAGE_CELLS`。
     #[inline]
-    unsafe fn bump_geometry_(
+    pub(crate) unsafe fn bump_geometry_(
         page: NonNull<Page>,
         base_cell: usize,
         cells: usize,
@@ -605,7 +645,7 @@ impl Page {
 
         let base_cell = state.base_ as usize;
         let cells = state.cells_ as usize;
-        let used = state.used_ as usize;
+        let used = state.used_() as usize;
         if used >= cells {
             return None;
         }
@@ -650,7 +690,7 @@ impl Page {
             unsafe { locator.write(LOCATOR_BIT | distance) };
         }
 
-        state.used_ = (end_cell - base_cell) as CellIndex;
+        state.set_used_((end_cell - base_cell) as CellIndex);
 
         // SAFETY: user_off 已校验落在页内，user_addr 非零；从页首偏移保留 provenance。
         Some(unsafe { NonNull::new_unchecked(base_ptr.add(user_off)) })
@@ -664,7 +704,7 @@ impl Page {
     pub(crate) unsafe fn returned_locked_(&self) -> CellIndex {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &*self.state_.get() };
-        state.returned_
+        state.returned_()
     }
 
     /// 本页最大空闲块 span；没有空闲块时为 0。
@@ -698,7 +738,7 @@ impl Page {
     pub(crate) unsafe fn chain_bounds_locked_(&self) -> (CellIndex, CellIndex) {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &*self.state_.get() };
-        (state.base_, state.used_)
+        (state.base_, state.used_())
     }
 
     /// 本页空闲链中是否存在能容纳 `layout` 的空闲块。
@@ -818,10 +858,10 @@ impl Page {
 
         // SAFETY: 调用方持有页锁。
         let state = unsafe { &mut *self.state_.get() };
-        state.returned_ = state.returned_.saturating_sub(consumed);
+        state.set_returned_(state.returned_().saturating_sub(consumed));
         // 若被分配的块原本一直延伸到 bump 高水位，更新“最后一块”的块头：有剩余时是
         // 剩余块，否则是新分配的活跃块。否则下一次 bump 会写入错误的前驱。
-        if best_end as usize == state.base_ as usize + state.used_ as usize {
+        if best_end as usize == state.base_ as usize + state.used_() as usize {
             // SAFETY: 持有页锁。
             let free = unsafe { &mut *self.free_.get() };
             free.bump_prev_ = if has_remainder { new_end } else { best_head };
@@ -965,19 +1005,21 @@ impl Page {
                     (*rem).free_prev_ = 0;
                 }
             }
-            state.returned_ = state
-                .returned_
-                .saturating_sub(new_end.saturating_sub(header_cell));
+            state.set_returned_(
+                state
+                    .returned_()
+                    .saturating_sub(new_end.saturating_sub(header_cell)),
+            );
             Option::Some((new_end, end.saturating_sub(new_end)))
         } else {
             // 剩余 < 2 cell：并入新块，把新块末尾扩展到 end。
             // SAFETY: header_cell 落在页内；持有页锁。
             unsafe { (*Self::header_at_(page, header_cell)).next_free_ = end };
-            state.returned_ = state.returned_.saturating_sub(span);
+            state.set_returned_(state.returned_().saturating_sub(span));
             Option::None
         };
         // 若空闲块延伸到 bump 高水位，更新最后一块的块头（有剩余时是剩余块）。
-        if end as usize == state.base_ as usize + state.used_ as usize {
+        if end as usize == state.base_ as usize + state.used_() as usize {
             // SAFETY: 持有页锁。
             let free = unsafe { &mut *self.free_.get() };
             free.bump_prev_ = if has_remainder { new_end } else { header_cell };
@@ -1289,7 +1331,7 @@ impl Page {
         }
         let mut cell = base;
         let mut prev = None;
-        let limit = base.saturating_add(state.used_);
+        let limit = base.saturating_add(state.used_());
         while cell < header_cell {
             // SAFETY: cell 在块链上。
             let next = unsafe { (*Self::header_at_(page, cell)).next_free_ };
@@ -1311,23 +1353,45 @@ impl Page {
         // 先读 owner → Core 的 free-list 开关：决定释放路径是否把块压入空闲链。
         // SAFETY: `page` 是有效的 Page 首指针；块仍活跃，页不会被释放，owner 指向仍然
         // 存活的 Core（Page 由它创建且尚未被回收）。
-        let (mode, owner, cleanup_mark) = {
+        let (mode, owner, cleanup_mark, cas_bump) = {
             let page_ref = unsafe { page.as_ref() };
             // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
             let owner = page_ref.owner_ptr_();
             // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
             let owner_ref = unsafe { owner.as_ref() };
             let mode = owner_ref.free_list_mode_();
+            // 默认 `NoFreeList`（且未开大页）走 `used_` 原子 CAS 路径：
+            // 分配快路径不取页锁，释放路径持页锁串行化。
+            let cas_bump = owner_ref.lock_free_bump_enabled_();
             // 大页有自己的单块回收路径，不走「放页锁 → 取链表锁」的两段式清理，
             // 因此不在这里打 CLEANING（它也不会被 cleanup_empty_page_ 清除）。
-            (mode, owner, !owner_ref.big_page_enabled_())
+            (
+                mode,
+                owner,
+                !owner_ref.big_page_enabled_() && !cas_bump,
+                cas_bump,
+            )
         };
         if mode.indexed() {
             // 页级索引模式：索引更新必须与页内元数据变更一起在链表锁内完成。
             // SAFETY: owner 仍存活；释放路径内部自行处理锁与空页升级。
             return unsafe { owner.as_ref().release_indexed_page_(page, header_cell) };
         }
-
+        if cas_bump {
+            // CAS 路径的释放：页锁只串行化「置空闲位 + 累加 returned_ + 封印」。
+            // 分配快路径不取页锁，页内状态是原子的；页锁的作用是避免「最后一个释放者
+            // 封印并清理后，另一个仍在释放函数里的线程访问已归还的 Page」。
+            // SAFETY: owner 仍存活；块仍活跃。
+            let page_ref = unsafe { page.as_ref() };
+            let guard = page_ref.lock_();
+            let became_empty = unsafe { page_ref.release_atomic_(page, header_cell) }.0;
+            drop(guard);
+            if became_empty {
+                // SAFETY: 页已封印、没有存活块；清理只动链表与 pending。
+                unsafe { owner.as_ref() }.cleanup_empty_page_atomic_(page);
+            }
+            return became_empty;
+        }
         let (became_empty, span) = {
             // SAFETY: `page` 是有效的 Page 首指针；页锁在释放块期间防止并发分配。
             let page_ref = unsafe { page.as_ref() };
@@ -1341,8 +1405,8 @@ impl Page {
             };
             if outcome.0 && cleanup_mark {
                 // 在放页锁之前声明清理所有权，堵住「释放页锁 → 取链表锁」窗口里
-                // 被 root 变空路径摘链归还的 use-after-free。
-                // SAFETY: 持有页锁，且整页已空。
+                // 被 root 变空路径摘链归还的 use-after-free（见 issue #4）。
+                // SAFETY: 持有页锁，且 release_locked_ 已确认整页为空。
                 unsafe { page_ref.mark_cleaning_locked_() };
             }
             drop(guard);
@@ -1408,7 +1472,7 @@ impl Page {
         // SAFETY: 调用方持有页锁。
         let state = unsafe { &*self.state_.get() };
         let base = state.base_ as usize;
-        let used_end = base.saturating_add(state.used_ as usize);
+        let used_end = base.saturating_add(state.used_() as usize);
         let header = Self::header_at_(page, header_cell);
         // SAFETY: header_cell 已校验小于 MAX_PAGE_CELLS，且调用方持有页锁。
         let flags = unsafe { (*header).order_flags_ };
@@ -1421,8 +1485,8 @@ impl Page {
             return Option::None;
         }
         let span = (next - header_cell as usize) as CellIndex;
-        let returned = state.returned_.checked_add(span)?;
-        if returned > state.used_ {
+        let returned = state.returned_().checked_add(span)?;
+        if returned > state.used_() {
             return Option::None;
         }
         Option::Some((base, used_end, span, next, returned))
@@ -1452,11 +1516,11 @@ impl Page {
         unsafe { (*header).order_flags_ = header_cell | FREE_BIT };
         // SAFETY: 调用方持有页锁。
         let state = unsafe { &mut *self.state_.get() };
-        state.returned_ = returned;
-        if returned == state.used_ {
+        state.set_returned_(returned);
+        if returned == state.used_() {
             // 整页已全部归还：回到初始 bump 状态，base_ / cells_ 保持不变。
-            state.used_ = 0;
-            state.returned_ = 0;
+            state.set_used_(0);
+            state.set_returned_(0);
             (true, span)
         } else {
             (false, span)
@@ -1558,10 +1622,10 @@ impl Page {
 
         // SAFETY: 调用方持有页锁。
         let state = unsafe { &mut *self.state_.get() };
-        state.returned_ = returned;
-        if returned == state.used_ {
-            state.used_ = 0;
-            state.returned_ = 0;
+        state.set_returned_(returned);
+        if returned == state.used_() {
+            state.set_used_(0);
+            state.set_returned_(0);
             // SAFETY: 持有页锁。
             let free = unsafe { &mut *self.free_.get() };
             free.free_head_ = 0;
@@ -1588,7 +1652,197 @@ impl Page {
         (false, span)
     }
 
-    /// 当前页是否已经全部归还（`returned_ == used_`）。
+    /// 页的 `(base_, cells_)`；初始化后不再变化，读取不需要页锁。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活（本页至少有一个存活块，或正被本线程独占）。
+    #[inline]
+    pub(crate) unsafe fn base_cells_(&self) -> (CellIndex, CellIndex) {
+        // SAFETY: 由调用方保证 page 存活；两字段初始化后不再修改。
+        let state = unsafe { &*self.state_.get() };
+        (state.base_, state.cells_)
+    }
+
+    /// 变体 B：读取 `used_`（Acquire，与 CAS 的发布配合）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活。
+    #[inline]
+    pub(crate) unsafe fn used_atomic_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证 page 存活。
+        unsafe { &*self.state_.get() }.used_.load(Ordering::Acquire)
+    }
+
+    /// 变体 B：用 CAS 把 bump 偏移从 `current` 推进到 `new`（预约一段 cell）。
+    ///
+    /// 返回 `true` 表示预约成功；失败说明有并发申请者抢先推进，调用方应重新读取。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活，且 `new` 由 [`Page::bump_geometry_`] 校验过。
+    #[inline]
+    pub(crate) unsafe fn reserve_bump_(&self, current: CellIndex, new: CellIndex) -> bool {
+        // SAFETY: 由调用方保证 page 存活。
+        let state = unsafe { &*self.state_.get() };
+        state
+            .used_
+            .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// 变体 B：把整个页从 `expected` 封印成 [`UNLINKING`]。
+    ///
+    /// 只有「归还最后一个块」的线程能成功；成功后本页归该线程清理，别的申请者读到
+    /// `UNLINKING` 会回退慢路径。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活。
+    #[inline]
+    pub(crate) unsafe fn seal_if_empty_(&self, expected: CellIndex) -> bool {
+        // SAFETY: 由调用方保证 page 存活。
+        let state = unsafe { &*self.state_.get() };
+        state
+            .used_
+            .compare_exchange(expected, UNLINKING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// 变体 B：`returned_` 累加 `span`，返回累加后的值。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活，且 `returned_ + span <= used_`。
+    #[inline]
+    pub(crate) unsafe fn add_returned_(&self, span: CellIndex) -> CellIndex {
+        // SAFETY: 由调用方保证 page 存活。
+        let state = unsafe { &*self.state_.get() };
+        state.returned_.fetch_add(span, Ordering::AcqRel) + span
+    }
+
+    /// 变体 B：读取 `returned_`（Acquire）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活。
+    #[inline]
+    pub(crate) unsafe fn returned_atomic_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证 page 存活。
+        unsafe { &*self.state_.get() }
+            .returned_
+            .load(Ordering::Acquire)
+    }
+
+    /// 变体 B：不取页锁归还一个块。
+    ///
+    /// 校验块头 → 置 `FREE_BIT` → `returned_ += span` → 若整页已空则 CAS 封印。
+    /// 返回 `(became_empty, span)`；重复释放或块头不一致返回 `(false, 0)`。
+    ///
+    /// # Safety
+    ///
+    /// 满足 `Allocator::deallocate` 契约；`page` 是有效 Page 首指针，块仍活跃。
+    pub(crate) unsafe fn release_atomic_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: CellIndex,
+    ) -> (bool, CellIndex) {
+        let used = unsafe { self.used_atomic_() };
+        if used == UNLINKING {
+            return (false, 0);
+        }
+        let (base, _cells) = unsafe { self.base_cells_() };
+        let base = base as usize;
+        let used_end = base.saturating_add(used as usize);
+        let header = Self::header_at_(page, header_cell);
+        // SAFETY: header_cell 已由调用方保证落在页内；块仍活跃，只有本线程释放它。
+        let flags = unsafe { (*header).order_flags_ };
+        if flags & ORDER_MASK != header_cell || flags & FREE_BIT != 0 {
+            return (false, 0);
+        }
+        // SAFETY: 同上。
+        let next = unsafe { (*header).next_free_ } as usize;
+        if (header_cell as usize) < base || next <= header_cell as usize || next > used_end {
+            return (false, 0);
+        }
+        let span = (next - header_cell as usize) as CellIndex;
+        // SAFETY: 块头归本线程；置 FREE_BIT 不会与其它释放者冲突。
+        unsafe { (*header).order_flags_ = header_cell | FREE_BIT };
+        let returned = unsafe { self.add_returned_(span) };
+        // 关键：非「最后一个释放者」在此之后**不再访问本页**。
+        //
+        // 页只有在所有 span 都计入 returned_ 后才可能被封印/归还；而 `fetch_add` 是本线程
+        // 对页的最后一次写入。若 returned_ != used_，说明还有别的存活块，本页不可能被还
+        // 归，直接返回是安全的。
+        if returned != used {
+            return (false, span);
+        }
+        // 本线程是最后一个释放者：其它释放者的 span 都已计入、且它们不会再碰本页；
+        // 申请者只能通过 CAS 抢占 used_。用**快照**做 CAS：若期间有申请者推进了 used_，
+        // CAS 失败，本页不空；否则封印成功。
+        if !unsafe { self.seal_if_empty_(used) } {
+            return (false, span);
+        }
+        (true, span)
+    }
+
+    /// 变体 B：把封印页复位成可分配空页（`used_ = returned_ = 0`）。
+    ///
+    /// 先写 `returned_`、再用 Release 写 `used_`：任何通过 CAS 看到 `used_ == 0` 的
+    /// 申请者，都能看到复位后的 `returned_`。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证 `page` 仍存活且已被封印（没有申请者能推进 `used_`）。
+    #[inline]
+    pub(crate) unsafe fn reset_sealed_(&self) {
+        // SAFETY: 由调用方保证 page 存活。
+        let state = unsafe { &*self.state_.get() };
+        debug_assert_eq!(state.used_.load(Ordering::Relaxed), UNLINKING);
+        state.returned_.store(0, Ordering::Relaxed);
+        state.used_.store(0, Ordering::Release);
+    }
+
+    /// 变体 B：在已预约的 cell 上写 `Off` 模式的块头（不记录物理前驱）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须已用 CAS 成功预约 `[header_cell, end_cell)`，且 `page` 存活。
+    #[inline]
+    pub(crate) unsafe fn write_bump_header_(
+        &self,
+        page: NonNull<Page>,
+        header_cell: usize,
+        user_off: usize,
+        end_cell: usize,
+    ) {
+        let user_cell = user_off / PTR;
+        let base_ptr = page.cast::<u8>().as_ptr();
+        // SAFETY: header_cell 由 bump_geometry_ 校验落在页内；调用方持有该段预约。
+        let header = unsafe { base_ptr.add(header_cell * PTR).cast::<BlockHeader>() };
+        // SAFETY: 同上；`Off` 模式不需要写 prev_cell_ / free_prev_。
+        unsafe {
+            (*header).order_flags_ = header_cell as CellIndex;
+            (*header).next_free_ = end_cell as CellIndex;
+        }
+        if user_cell > header_cell + 1 {
+            // 块头与用户块之间有对齐 padding：在紧邻用户块的 cell 写 locator，
+            // `deallocate` 才能从用户指针反推块头（与 `try_alloc_locked_impl_` 一致）。
+            let distance = (user_cell - 1 - header_cell) as CellIndex;
+            debug_assert!(distance < ORDER_MASK);
+            let locator_cell = user_cell - 1;
+            let locator_off = locator_cell * PTR;
+            // SAFETY: locator_off 落在本块 padding 内，调用方持有该段预约。
+            let locator = unsafe { base_ptr.add(locator_off).cast::<CellIndex>() };
+            // SAFETY: 同上。
+            unsafe { locator.write(LOCATOR_BIT | distance) };
+        }
+    }
+
+    /// 当前页是否已经全部归还（`returned_ == used_`），且不是哨兵状态。
+    ///
+    /// `UNLINKING`（已摘链、在 pending）与 `CLEANING`（归释放者清理）都不算可分配的空页。
     ///
     /// # Safety
     ///
@@ -1596,10 +1850,26 @@ impl Page {
     pub(crate) unsafe fn empty_locked_(&self) -> bool {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &*self.state_.get() };
-        state.used_ != CLEANING && state.returned_ == state.used_
+        state.used_() != UNLINKING
+            && state.used_() != CLEANING
+            && state.returned_() == state.used_()
+    }
+
+    /// 读取当前 `used_`（bump 偏移或哨兵值）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn used_locked_(&self) -> CellIndex {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &*self.state_.get() };
+        state.used_()
     }
 
     /// 把刚变空的页声明为 [`CLEANING`]：归释放最后一块的线程清理。
+    ///
+    /// 只应在 `release_locked_` 返回「整页已空」（此时 `used_`/`returned_` 都已归零）后
+    /// 调用；重复声明是空操作。
     ///
     /// # Safety
     ///
@@ -1607,14 +1877,21 @@ impl Page {
     pub(crate) unsafe fn mark_cleaning_locked_(&self) {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &mut *self.state_.get() };
-        debug_assert_eq!(state.used_, state.returned_, "CLEANING 只能标在空页上");
-        if state.used_ != CLEANING {
-            state.used_ = CLEANING;
-            state.returned_ = 0;
+        debug_assert_eq!(
+            state.used_(),
+            state.returned_(),
+            "CLEANING 只能标在整页已空的页上"
+        );
+        if state.used_() != CLEANING {
+            state.set_used_(CLEANING);
+            state.set_returned_(0);
         }
     }
 
-    /// 清除 [`CLEANING`] 声明，把页恢复成空页。
+    /// 清除 [`CLEANING`] 声明，把页恢复成 `used_ == returned_ == 0` 的空页。
+    ///
+    /// 只有释放最后一块的线程（在 `cleanup_empty_page_` 里）会调用；对非 `CLEANING`
+    /// 的页是空操作。
     ///
     /// # Safety
     ///
@@ -1622,10 +1899,24 @@ impl Page {
     pub(crate) unsafe fn clear_cleaning_locked_(&self) {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &mut *self.state_.get() };
-        if state.used_ == CLEANING {
-            state.used_ = 0;
-            state.returned_ = 0;
+        if state.used_() == CLEANING {
+            state.set_used_(0);
+            state.set_returned_(0);
         }
+    }
+
+    /// 摘链前把空页标成 [`UNLINKING`]，禁止快路径预约。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，且已确认本页为空（`used_ == returned_ == 0`）。
+    pub(crate) unsafe fn mark_unlinking_locked_(&self) {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        debug_assert_eq!(state.used_(), 0, "只有空页才能标记 UNLINKING");
+        debug_assert_eq!(state.returned_(), 0, "只有空页才能标记 UNLINKING");
+        state.set_used_(UNLINKING);
+        state.set_returned_(0);
     }
 
     /// 本页从 `base_` 起可用的 cell 数（`PageState.cells_`）。
@@ -1742,7 +2033,7 @@ impl Page {
         // SAFETY: 持有页锁。
         let state = unsafe { &*page.as_ref().state_.get() };
         let base = state.base_ as usize;
-        let end = base.saturating_add(state.used_ as usize);
+        let end = base.saturating_add(state.used_() as usize);
         let mut cell = base;
         let mut freed = 0u16;
         while cell < end {
@@ -1767,7 +2058,7 @@ impl Page {
     ///
     /// 从 `base_` 开始，沿每个块头的 `next_free`（本块末尾 / 下一块头）走到
     /// `base_ + used_`；同时校验链范围、order 一致性，以及已归还 cell 数是否等于
-    /// `state.returned_`。用于 debug 与 `BumpListAlloc` 析构时的未释放内存警告。
+    /// `state.returned_()`。用于 debug 与 `BumpListAlloc` 析构时的未释放内存警告。
     ///
     /// # Errors
     ///
@@ -1793,17 +2084,17 @@ impl Page {
         let state = unsafe { &*self.state_.get() };
         let base = state.base_ as usize;
         let cells = state.cells_ as usize;
-        let used = state.used_ as usize;
+        let used = state.used_() as usize;
 
         let page_end = base.checked_add(cells).ok_or("page capacity overflow")?;
         if page_end > MAX_PAGE_CELLS {
             return Err("page capacity exceeds MAX_PAGE_CELLS");
         }
-        if state.returned_ > state.used_ {
+        if state.returned_() > state.used_() {
             return Err("returned exceeds used");
         }
         if used == 0 {
-            if state.returned_ != 0 {
+            if state.returned_() != 0 {
                 return Err("non-zero returned on empty page");
             }
             return Result::Ok((0, 0));
@@ -1811,7 +2102,7 @@ impl Page {
 
         // SAFETY: 持有页锁。
         let (live, freed) = unsafe {
-            Self::validate_block_chain_locked_(page, base, used, cells, state.returned_)
+            Self::validate_block_chain_locked_(page, base, used, cells, state.returned_())
         }?;
         // free-list 模式额外校验页内空闲链与物理块链、free_max_ 一致。
         if mode.uses_free_chain() {
@@ -2179,7 +2470,7 @@ mod tests_ {
 
         let state = unsafe { &*page_ref.state_.get() };
         assert_eq!((state.base_, state.cells_), (first_cell, page.capacity));
-        assert_eq!(state.returned_, 0);
+        assert_eq!(state.returned_(), 0);
         assert!(!unsafe { page_ref.empty_locked_() });
 
         for (index, ptr) in ptrs.iter().enumerate() {
@@ -2188,7 +2479,7 @@ mod tests_ {
             assert_eq!(empty, index + 1 == ptrs.len());
         }
         let state = unsafe { &*page_ref.state_.get() };
-        assert_eq!((state.used_, state.returned_), (0, 0));
+        assert_eq!((state.used_(), state.returned_()), (0, 0));
         assert!(unsafe { page_ref.empty_locked_() });
         assert_eq!(page_ref.scan_chain_(page.page).expect("链有效"), (0, 0));
     }
@@ -2261,7 +2552,7 @@ mod tests_ {
         assert!(Page::release_page_(page.page, cell));
         assert!(!Page::release_page_(page.page, cell));
         let state = unsafe { &*page_ref.state_.get() };
-        assert_eq!((state.used_, state.returned_), (0, 0));
+        assert_eq!((state.used_(), state.returned_()), (0, 0));
         assert!(unsafe { page_ref.empty_locked_() });
         assert_eq!(page_ref.scan_chain_(page.page).expect("链有效"), (0, 0));
     }
@@ -2287,19 +2578,19 @@ mod tests_ {
         let (cell_a, cell_b) = (header_cell_(a), header_cell_(b));
 
         let state = unsafe { &*page_ref.state_.get() };
-        assert!(state.used_ > 0);
-        assert_eq!(state.returned_, 0);
+        assert!(state.used_() > 0);
+        assert_eq!(state.returned_(), 0);
         assert!(!unsafe { page_ref.empty_locked_() });
 
         assert!(!Page::release_page_(page.page, cell_a));
         let state = unsafe { &*page_ref.state_.get() };
-        assert!(state.returned_ > 0);
-        assert!(state.returned_ < state.used_);
+        assert!(state.returned_() > 0);
+        assert!(state.returned_() < state.used_());
         assert!(!unsafe { page_ref.empty_locked_() });
 
         assert!(Page::release_page_(page.page, cell_b));
         let state = unsafe { &*page_ref.state_.get() };
-        assert_eq!((state.used_, state.returned_), (0, 0));
+        assert_eq!((state.used_(), state.returned_()), (0, 0));
         assert!(unsafe { page_ref.empty_locked_() });
     }
 
