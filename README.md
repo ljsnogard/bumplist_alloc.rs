@@ -52,7 +52,7 @@ assert_eq!(&copy[..], &[1, 2, 3, 4]);
 ## 固定页大小
 
 同一个 `BumpListAlloc` 实例的所有**普通 Page** 大小相同，页大小来自有限枚举；
-开启 `big_page` 时，超页请求使用独立的大页，其大小由请求的 `Layout` 决定：
+选择 `BigPage` 策略时，超页请求使用独立的大页，其大小由请求的 `Layout` 决定：
 
 | 选项 | 字节数 |
 | --- | ---: |
@@ -73,23 +73,37 @@ assert_eq!(&copy[..], &[1, 2, 3, 4]);
 - 32 位平台上限 128 KiB，`PageSize::P256K` 会返回
   `BumpListAllocError::UnsupportedPageSize`。
 
-未开启 `big_page` 特性时，一个分配块必须完整落在一个 Page 内，**超过页可容纳空间的
-请求返回 `AllocError`**。开启 `big_page` 后，超页请求由独立的 `BigPageList` 承接：
-每次分配一个只放一个块的专用 Page，块头仍位于页内很小的 cell 下标，释放后整页立即
-摘链并归还给底层分配器。大页与小页使用两条互不相邻的链表，普通页的分配、释放与
+默认策略（`NoFreeList`）下，一个分配块必须完整落在一个 Page 内，**无法保证放进
+普通页的请求返回 `AllocError`**。选择 `BigPage` 策略后，这类请求由独立的大页承接：
+
+```rust
+use bumplist_alloc::{BigPage, BumpListAlloc, MostFullFirst, PageSize};
+use std::alloc::Global;
+
+// 只打开大页。
+let bump = BumpListAlloc::with_big_page(Global, PageSize::P2K)?;
+
+// 大页 + free-list。
+let bump = BumpListAlloc::with_policy::<BigPage<MostFullFirst>>(Global, PageSize::P2K)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+大页每次分配一个只放一个块的专用 Page，块头仍位于页内很小的 cell 下标，释放后整页
+立即摘链并归还给底层分配器。大页与小页使用两条互不相邻的链表，普通页的分配、释放与
 “最多保留一个空页”的策略不受影响。
 
-默认构建适合小对象池；`Vec` / `String` 等容器在增长到超过页容量时，开启 `big_page`
-可以继续扩容，关闭时会走 `handle_alloc_error`，此时请选择足够大的页或只用小块。
+默认构建适合小对象池；`Vec` / `String` 等容器在增长到超过页容量时，选择 `BigPage`
+策略可以继续扩容，未选择时会走 `handle_alloc_error`，此时请选择足够大的页或只用小块。
 
-空 `tail_` 页若因对齐要求放不下某个请求，会直接返回 `AllocError`，不会为它追加
-同大小的新页。第一页因为要容纳 `InitPage<A>` 而容量更小；如果请求只是超过第一页的
-容量、但仍能放进普通页，分配路径会追加一个普通页。
+`fits_page_` 按“一定能放进一个全新普通页”判断：统一使用 `needed_span_` 上界，
+判断本身没有分支。因此空 `tail_` 页不会因为对齐 padding 而偶然失败；放不进普通页
+的请求要么交给 `BigPage`，要么返回 `AllocError`。第一页因为要容纳 `InitPage<A>` 而
+容量更小；如果请求只是超过第一页容量、但仍能放进普通页，分配路径会追加一个普通页。
 
 ## 结构
 
 ```text
-BumpListAlloc<A>                 // 只有一个指针（#[repr(transparent)]）
+BumpListAlloc<S, A>              // 只有一个指针（#[repr(transparent)]）
 └── NonNull<InitPage<A>> ──> 第一页内存（page_size 字节）
     ├── Page                     // 页头，偏移 0
     ├── BumpListCore             // 非泛型核心；Page.owner_ 指向它
@@ -100,7 +114,7 @@ BumpListAlloc<A>                 // 只有一个指针（#[repr(transparent)]）
     │   ├── inner_: PageList
     │   │   ├── head_ ──> Page A <──> Page B <──> Page C
     │   │   └── tail_                     // 分配时优先尝试的页
-    │   └── big_: BigPageList             // 仅 big_page 特性；与 inner_ 分离
+    │   └── big_: PageList                // 大页链表（BigPage 策略）；默认空，与 inner_ 分离
     ├── MaybeUninit<A>           // 底层分配器
     └── ... 用户可分配区域 ...
 
@@ -137,7 +151,7 @@ backing lock 串行化所有对 `A` 的 allocate / deallocate 调用。`CoreStat
   线性查找；
 - 页锁：owner 指针的最低位，保护本页的 bump 游标、`PageState` 与块链状态；owner
   指向非泛型的 `BumpListCore`，它至少按指针宽度对齐，最低位必然为 0，因此不需要额外
-  的锁字段；开启 `big_page` 时次低位另外标记“这是一张大页”。
+  的锁字段；次低位保留给 `BigPage` 策略，用来标记“这是一张大页”。
 
 `NoFreeList` 的 `deallocate` 只需要页锁。启用 free-list 后：`PerPage` 模式仍在页锁内
 完成合并与入链；页级索引模式（`MostFullFirst` / `LeastFullFirst` / `SegregatedFit`）
@@ -154,8 +168,8 @@ backing lock 串行化所有对 `A` 的 allocate / deallocate 调用。`CoreStat
 
 大页是“只放一个块”的专用 Page：`PageState` 为 `base_ = h`、`cells_ = 1`、
 `used_ ∈ {0, 1}`，块头紧贴用户块，因此小块那套 `locate_block_` / `release_locked_`
-仍可直接使用。大页挂在独立的 `BigPageList` 上，永不成为普通分配的 `tail_`；块释放
-后整页立即摘链并按 `BigPage` 里记录的原始布局归还给底层分配器，不进入空页缓存。
+仍可直接使用。大页挂在独立的 `big_` 链表上，永不成为普通分配的 `tail_`；块释放
+后整页立即摘链并按大页页头记录的原始布局归还给底层分配器，不进入空页缓存。
 
 第一页的构造与析构是自引用的关键：构造时先申请 `page_size` 字节、按
 `align_of::<InitPage<A>>()` 对齐的内存，再原地写 Page、A、Core；析构时先归还所有普通
@@ -188,10 +202,13 @@ cargo test --features std
   `denco_arena` 的 `TrArena` / `TrArenaBytes` / `TrAllocSource` 转发与 `Box` 等场景；
   只有受信任句柄（`&BumpListAlloc` / `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>`，
   或自定义 `unsafe impl TrStableCloneHandle`）才让包装实现 `AllocatorClone`；
-- `big_page`：开启后支持超过普通页容量的单次分配；大页使用独立的 `BigPageList`，
-  释放后立即归还 backing，普通页热路径与空页策略不变。关闭时保持旧行为；
-- `free-list`：通过 `BumpListAlloc` 的**泛型参数**选择策略——`BumpListAlloc<S = NoFreeList, A = Global>`
-  （`S` 在前、`A` 在后，`A` 保持默认 `Global`）。默认 `NoFreeList` 关闭、zero-cost；
+- `BigPage` 策略：`BumpListAlloc::with_big_page` / `with_policy::<BigPage<...>>` 支持
+  超过普通页容量的单次分配；大页使用独立链表，释放后立即归还 backing，普通页热路径
+  与空页策略不变。默认策略不开启大页；
+- `free-list`：通过 `BumpListAlloc` 的**泛型参数**选择策略——
+  `BumpListAlloc<S: AllocStrategy = NoFreeList, A: Allocator + Send = Global>`。
+  `S` 是组合策略：内置 free-list 策略默认“大页关闭”，`BigPage<P>` 在任意策略 `P` 上
+  打开大页。默认 `NoFreeList` 关闭、zero-cost；
   显式 `BumpListAlloc::with_strategy::<MostFullFirst, _>(alloc, page_size)` 开启后，释放的块
   进入页内空闲链供复用（含大块拆分与相邻空闲块合并）。内置 `MostFullFirst`（最满页优先）、
   `SegregatedFit`（页级 `free_max_` 尺寸类 + 按 span 升序的页内空闲链，选页/选块接近
@@ -211,7 +228,7 @@ cargo test --features std
 - 默认 `A = Global`；`A: Send` 时 `BumpListAlloc` 是 `Send + Sync`（`A` 的访问由
   backing lock 串行化，不要求 `A: Sync`）；
 - 所有普通 Page 同大小；第一页永久保留，此外最多保留一个空 Page，其余空页归还；
-  大页（`big_page`）使用独立链表，释放后立即归还，不参与空页缓存；
+  大页（`BigPage` 策略）使用独立链表，释放后立即归还，不参与空页缓存；
 - 构造时立即申请第一页，因此 `new` / `new_in` 可能因页大小或底层分配失败而返回错误；
 - `no_std`，无外部依赖；锁为自旋锁。
 
@@ -219,18 +236,16 @@ cargo test --features std
 
 ```bash
 cargo test
-cargo test --features big_page
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 python3 ../format_use_imports.py --check src tests
 ```
 
-小页分配 / 回收的微基准（对比 `big_page` 开关）：
+小页分配 / 回收的微基准（对比默认策略、`BigPage` 未产生大页、`BigPage` 有一个 live 大页）：
 
 ```bash
 cargo bench --bench small_alloc
-cargo bench --features big_page --bench small_alloc
 ```
 
 free-list 策略的对比基准（`NoFreeList` / `MostFullFirst` / `SegregatedFit` /

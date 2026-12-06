@@ -24,7 +24,7 @@
   提案、Miri 复现与完整契约（C1–C5）见 issue；本地摘要见
   [`clone-refcount-20261119-1955.md`](clone-refcount-20261119-1955.md)。
 - [#2 把 `big_page` 从 Cargo 特性改为代码声明的 `BigPage` 策略](https://github.com/ljsnogard/bumplist_alloc.rs/issues/2) ——
-  **已定稿，尚未实施**：`S` 提升为 `AllocStrategy`，`BigPage<P = NoFreeList>` 作为
+  **已实施（2026-12-07，`feat/big-page-policy`）**：`S` 提升为 `AllocStrategy`，`BigPage<P = NoFreeList>` 作为
   组合器；`with_policy` / `with_big_page` 工厂；`BumpListCore` 常驻 `big_`；
   `fits_page_` 收紧为“一定能放进全新普通页”的 span 上界；删除 `big_page` 特性，
   不升版本。本地摘要见
