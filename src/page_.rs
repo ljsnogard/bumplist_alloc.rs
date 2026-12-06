@@ -145,6 +145,13 @@ pub(crate) struct PageFreeList {
 /// `prev_cell_` 的未知哨兵：bump 分配的块没有立即写入物理前驱，释放时再扫描确定。
 pub(crate) const PREV_UNKNOWN: CellIndex = CellIndex::MAX;
 
+/// `PageState.used_` 的哨兵：最后一块刚归还、等待释放者完成空页清理。
+///
+/// 它在「释放页锁 → 取链表锁」这段窗口内声明该页归释放者所有，`empty_locked_`
+/// 对它返回 `false`，于是别的线程（例如 root 变空时清理 tail 的线程）不会把它当
+/// 空页摘链/归还。
+pub(crate) const CLEANING: CellIndex = CellIndex::MAX - 1;
+
 /// Page 头。
 ///
 /// 字段按大小降序手动布置：`links_`（2 个指针）、`state_`（8 字节）、`free_`
@@ -1304,12 +1311,18 @@ impl Page {
         // 先读 owner → Core 的 free-list 开关：决定释放路径是否把块压入空闲链。
         // SAFETY: `page` 是有效的 Page 首指针；块仍活跃，页不会被释放，owner 指向仍然
         // 存活的 Core（Page 由它创建且尚未被回收）。
-        let (mode, owner) = {
+        let (mode, owner, cleanup_mark) = {
             let page_ref = unsafe { page.as_ref() };
             // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
             let owner = page_ref.owner_ptr_();
             // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
-            (unsafe { owner.as_ref() }.free_list_mode_(), owner)
+            let owner_ref = unsafe { owner.as_ref() };
+            let mode = owner_ref.free_list_mode_();
+            (
+                mode,
+                owner,
+                matches!(mode, FreeListMode::Off) && !owner_ref.big_page_enabled_(),
+            )
         };
         if mode.indexed() {
             // 页级索引模式：索引更新必须与页内元数据变更一起在链表锁内完成。
@@ -1328,6 +1341,12 @@ impl Page {
             } else {
                 unsafe { page_ref.release_locked_(page, header_cell) }
             };
+            if outcome.0 && cleanup_mark {
+                // 在放页锁之前声明清理所有权，堵住「释放页锁 → 取链表锁」窗口里
+                // 被 root 变空路径摘链归还的 use-after-free。
+                // SAFETY: 持有页锁，且整页已空。
+                unsafe { page_ref.mark_cleaning_locked_() };
+            }
             drop(guard);
             outcome
         };
@@ -1579,7 +1598,36 @@ impl Page {
     pub(crate) unsafe fn empty_locked_(&self) -> bool {
         // SAFETY: 由调用方保证页锁。
         let state = unsafe { &*self.state_.get() };
-        state.returned_ == state.used_
+        state.used_ != CLEANING && state.returned_ == state.used_
+    }
+
+    /// 把刚变空的页声明为 [`CLEANING`]：归释放最后一块的线程清理。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁，并且刚刚完成最后一块的归还。
+    pub(crate) unsafe fn mark_cleaning_locked_(&self) {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        debug_assert_eq!(state.used_, state.returned_, "CLEANING 只能标在空页上");
+        if state.used_ != CLEANING {
+            state.used_ = CLEANING;
+            state.returned_ = 0;
+        }
+    }
+
+    /// 清除 [`CLEANING`] 声明，把页恢复成空页。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须持有本 Page 的页锁。
+    pub(crate) unsafe fn clear_cleaning_locked_(&self) {
+        // SAFETY: 由调用方保证页锁。
+        let state = unsafe { &mut *self.state_.get() };
+        if state.used_ == CLEANING {
+            state.used_ = 0;
+            state.returned_ = 0;
+        }
     }
 
     /// 本页从 `base_` 起可用的 cell 数（`PageState.cells_`）。

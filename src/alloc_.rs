@@ -1162,6 +1162,9 @@ impl BumpListCore {
         // SAFETY: 调用方保证 page 仍然有效（活跃块刚刚归还或旧 tail）。
         let page_ref = unsafe { page.as_ref() };
         let page_guard = page_ref.lock_();
+        // 清除释放者的 CLEANING 声明，把页恢复成可判空的空页。
+        // SAFETY: 持有页锁。
+        unsafe { page_ref.clear_cleaning_locked_() };
         // 期间可能被 tail 分配复用，需要重新确认。
         // SAFETY: 持有页锁。
         if unsafe { !page_ref.empty_locked_() } {
