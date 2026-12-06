@@ -882,6 +882,13 @@ impl BumpListCore {
         // SAFETY: 持有页锁；合并/入链/空页重置都在页锁内完成。
         let (became_empty, _span) =
             unsafe { page_ref.release_free_list_locked_(page, header_cell) };
+        if became_empty {
+            // 页级索引模式同样是「先放两把锁、再进 cleanup_empty_page_」两段式；
+            // 在放页锁前声明清理所有权，防止 root 变空路径在这个窗口里把本页摘链归还。
+            // SAFETY: 持有页锁，且整页已空（release_free_list_locked_ 已把 used_/returned_
+            // 归零）。
+            unsafe { page_ref.mark_cleaning_locked_() };
+        }
         // SAFETY: 持有页锁。
         if !became_empty && unsafe { page_ref.has_free_locked_() } {
             // SAFETY: 持有链表锁与页锁。

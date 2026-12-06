@@ -1318,11 +1318,9 @@ impl Page {
             // SAFETY: owner 在 Page 生命周期内稳定且指向存活的 Core。
             let owner_ref = unsafe { owner.as_ref() };
             let mode = owner_ref.free_list_mode_();
-            (
-                mode,
-                owner,
-                matches!(mode, FreeListMode::Off) && !owner_ref.big_page_enabled_(),
-            )
+            // 大页有自己的单块回收路径，不走「放页锁 → 取链表锁」的两段式清理，
+            // 因此不在这里打 CLEANING（它也不会被 cleanup_empty_page_ 清除）。
+            (mode, owner, !owner_ref.big_page_enabled_())
         };
         if mode.indexed() {
             // 页级索引模式：索引更新必须与页内元数据变更一起在链表锁内完成。
