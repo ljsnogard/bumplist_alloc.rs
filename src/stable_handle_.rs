@@ -26,7 +26,7 @@
 use alloc::{rc::Rc, sync::Arc};
 use core::{alloc::Allocator, ops::Deref};
 
-use crate::{BumpListAlloc, FreeListStrategy};
+use crate::{AllocStrategy, BumpListAlloc};
 
 /// 受信任的稳定 clone 句柄：`D::clone` 必须返回指向**同一个** arena 的句柄。
 ///
@@ -132,7 +132,7 @@ use crate::{BumpListAlloc, FreeListStrategy};
 pub unsafe trait TrStableCloneHandle<S, A>:
     Clone + Deref<Target = BumpListAlloc<S, A>>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
 }
@@ -142,7 +142,7 @@ where
 // 不新建 arena、不 unwind。
 unsafe impl<S, A> TrStableCloneHandle<S, A> for &BumpListAlloc<S, A>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
 }
@@ -152,7 +152,7 @@ where
 // 计数溢出时 abort 而非 unwind。
 unsafe impl<S, A> TrStableCloneHandle<S, A> for Arc<BumpListAlloc<S, A>>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
 }
@@ -162,7 +162,7 @@ where
 // 计数溢出会 abort 而不是 unwind。
 unsafe impl<S, A> TrStableCloneHandle<S, A> for Rc<BumpListAlloc<S, A>>
 where
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
 }

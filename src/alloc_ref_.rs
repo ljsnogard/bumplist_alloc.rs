@@ -38,7 +38,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{BumpListAlloc, FreeListStrategy, NoFreeList, TrStableCloneHandle};
+use crate::{AllocStrategy, BumpListAlloc, NoFreeList, TrStableCloneHandle};
 
 /// 把稳定 `Deref` 句柄适配成 [`Allocator`]（受信任句柄下还有 [`AllocatorClone`]）的
 /// 薄包装。
@@ -80,7 +80,7 @@ use crate::{BumpListAlloc, FreeListStrategy, NoFreeList, TrStableCloneHandle};
 pub struct BumpListAllocRef<D, S = NoFreeList, A = Global>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     inner_: D,
@@ -91,7 +91,7 @@ where
 impl<D, S, A> BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     /// 由 `Deref<Target = BumpListAlloc>` 句柄构造。
@@ -125,7 +125,7 @@ where
 impl<D, S, A> Clone for BumpListAllocRef<D, S, A>
 where
     D: Clone + Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn clone(&self) -> Self {
@@ -140,7 +140,7 @@ where
 impl<D, S, A> Deref for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     type Target = D::Target;
@@ -153,7 +153,7 @@ where
 impl<D, S, A> fmt::Debug for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>> + fmt::Debug,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -169,7 +169,7 @@ where
 unsafe impl<D, S, A> Allocator for BumpListAllocRef<D, S, A>
 where
     D: Deref<Target = BumpListAlloc<S, A>>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -193,7 +193,7 @@ where
 unsafe impl<D, S, A> AllocatorClone for BumpListAllocRef<D, S, A>
 where
     D: TrStableCloneHandle<S, A>,
-    S: FreeListStrategy,
+    S: AllocStrategy,
     A: Allocator + Send,
 {
 }
@@ -206,12 +206,12 @@ mod denco_impls_ {
     use core::{alloc::Allocator, ops::Deref};
 
     use super::BumpListAllocRef;
-    use crate::{BumpListAlloc, FreeListStrategy};
+    use crate::{AllocStrategy, BumpListAlloc};
 
     impl<'alloc, D, S, A> TrArena<'alloc> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         type Error = <BumpListAlloc<S, A> as TrArena<'alloc>>::Error;
@@ -242,7 +242,7 @@ mod denco_impls_ {
     impl<'alloc, D, S, A> TrArenaBytes<'alloc> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         type AllocBytesAsync<'a>
@@ -264,7 +264,7 @@ mod denco_impls_ {
     impl<'alloc, D, S, A> TrAllocSource<'alloc, BumpListAllocRef<D, S, A>> for BumpListAllocRef<D, S, A>
     where
         D: 'alloc + Clone + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + FreeListStrategy,
+        S: 'alloc + AllocStrategy,
         A: 'alloc + Allocator + Send,
     {
         fn alloc_from(arena: &'alloc BumpListAllocRef<D, S, A>) -> Self {

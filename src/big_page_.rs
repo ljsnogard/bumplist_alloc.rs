@@ -1,29 +1,62 @@
-//! 大页：只放一个块的专用 Page。
+//! 大页策略与只放一个块的专用 Page。
 //!
-//! 由 `big_page` 特性启用。一次超过普通页容量的分配会申请一块独立的 backing 内存，
-//! 在其中构造 `Page` + [`BigPage`] 扩展头 + 一个 `BlockHeader`，用户块紧跟在块头之后。
+//! 由 [`BigPage`] 策略启用。一次超过普通页容量的分配会申请一块独立的 backing 内存，
+//! 在其中构造 `Page` + [`BigPageHeader`] 扩展头 + 一个 `BlockHeader`，用户块紧跟在块头之后。
 //! 块头仍位于页内很小的 cell 下标 `BIG_PAGE_CELLS`，因此 15 位 `order_flags_` /
 //! `next_free_` 足以让现有 `release_locked_` 把整页判空；真实的数据大小只记录在
 //! `alloc_size_` 里，由 `dealloc_parts_` 用于归还 backing。
 //!
-//! 大页与普通页分属两条链表（见 `alloc_::BigPageList` 的使用），因此普通页的分配、
+//! 大页与普通页分属两条链表（见 `alloc_` 中 `big_` 的使用），因此普通页的分配、
 //! 释放与空页缓存完全看不到大页。
 
-use core::{alloc::Layout, mem, ptr::NonNull};
+use core::{alloc::Layout, marker::PhantomData, mem, ptr::NonNull};
 
 use crate::{
     alloc_::BumpListCore,
+    free_list_::{AllocStrategy, NoFreeList},
     page_::{CellIndex, LARGE_BIT, PTR, Page},
     page_size_::MAX_PAGE_CELLS,
 };
 
+/// 大页策略：在 `P` 之上允许单次分配超过普通页容量。
+///
+/// `P` 是同一 arena 上的其它分配策略（通常是 free-list 策略），默认
+/// [`NoFreeList`]；本类型是零大小标记，不持有状态。通过
+/// [`BumpListAlloc::with_big_page`](crate::BumpListAlloc::with_big_page) 或
+/// [`BumpListAlloc::with_policy`](crate::BumpListAlloc::with_policy) 在构造时选择。
+///
+/// # Examples
+///
+/// ```
+/// use bumplist_alloc::{BigPage, BumpListAlloc, PageSize};
+/// use std::alloc::Global;
+///
+/// let bump = BumpListAlloc::with_big_page(Global, PageSize::P2K)?;
+/// assert!(bump.big_page_enabled());
+/// assert!(!bump.free_list_enabled());
+///
+/// // 与 free-list 组合。
+/// use bumplist_alloc::MostFullFirst;
+/// let both = BumpListAlloc::with_policy::<BigPage<MostFullFirst>>(Global, PageSize::P2K)?;
+/// assert!(both.big_page_enabled());
+/// assert!(both.free_list_enabled());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct BigPage<P: AllocStrategy = NoFreeList>(PhantomData<P>);
+
+impl<P: AllocStrategy> AllocStrategy for BigPage<P> {
+    type FreeList = P::FreeList;
+    const BIG_PAGE: bool = true;
+}
+
 /// 大页的页头 + 扩展元数据。
 ///
-/// `Page` 必须在偏移 0：`NonNull<BigPage>` 与 `NonNull<Page>` 同址，链表与页锁都按
+/// `Page` 必须在偏移 0：`NonNull<BigPageHeader>` 与 `NonNull<Page>` 同址，链表与页锁都按
 /// `Page` 首地址工作。三个 `usize` 记录 backing 的原始布局；用户块从
 /// `base + (BIG_PAGE_CELLS + 1) * PTR` 开始，因此不会覆盖这些字段。
 #[repr(C)]
-pub(crate) struct BigPage {
+pub(crate) struct BigPageHeader {
     /// 必须是第一个字段。
     pub(crate) page_: Page,
     /// backing 分配返回的原始指针（可能早于 Page 首地址）。
@@ -35,10 +68,10 @@ pub(crate) struct BigPage {
 }
 
 /// 大页 Page 头占用的 cell 数。
-pub(crate) const BIG_PAGE_CELLS: usize = mem::size_of::<BigPage>().div_ceil(PTR);
+pub(crate) const BIG_PAGE_CELLS: usize = mem::size_of::<BigPageHeader>().div_ceil(PTR);
 
 const _: () = {
-    assert!(mem::offset_of!(BigPage, page_) == 0);
+    assert!(mem::offset_of!(BigPageHeader, page_) == 0);
     assert!(BIG_PAGE_CELLS < MAX_PAGE_CELLS);
 };
 
@@ -106,7 +139,7 @@ impl BigGeometry {
     }
 }
 
-impl BigPage {
+impl BigPageHeader {
     /// 初始化大页的 `Page` 头、扩展字段与单块块头。
     ///
     /// # Safety
@@ -121,10 +154,10 @@ impl BigPage {
     ) -> NonNull<Page> {
         let head_bytes = (geometry.header_cell_ as usize + 1) * PTR;
         let mem = NonNull::slice_from_raw_parts(base.cast::<u8>(), head_bytes);
-        // SAFETY: slice 覆盖 Page + BigPage 扩展字段 + 块头；内存独占且对齐。
+        // SAFETY: slice 覆盖 Page + BigPageHeader 扩展字段 + 块头；内存独占且对齐。
         let page =
             unsafe { Page::init_in_place_with_tag_(mem, core, geometry.header_cell_, LARGE_BIT) };
-        let big = page.cast::<BigPage>().as_ptr();
+        let big = page.cast::<BigPageHeader>().as_ptr();
         // SAFETY: 扩展字段位于 [base, base + head_bytes) 内，且尚未共享。
         unsafe {
             (*big).raw_ = raw;
@@ -145,7 +178,7 @@ impl BigPage {
     ///
     /// `page` 必须是仍然存活、已经初始化的大页；调用后该页立即失效。
     pub(crate) unsafe fn dealloc_parts_(page: NonNull<Page>) -> (NonNull<u8>, Layout) {
-        let big = page.cast::<BigPage>().as_ptr();
+        let big = page.cast::<BigPageHeader>().as_ptr();
         // SAFETY: 扩展字段位于页头内，且调用方保证 page 是有效大页。
         let (raw, size, align) = unsafe { ((*big).raw_, (*big).alloc_size_, (*big).alloc_align_) };
         // SAFETY: size/align 正是 BigGeometry::new_ 校验并用于 allocate 的布局。
