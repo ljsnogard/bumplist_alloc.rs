@@ -107,7 +107,7 @@ mod page_size_;
 mod stable_handle_;
 mod state_;
 
-pub use alloc_::BumpListAlloc;
+pub use alloc_::{BumpListAlloc, TrBumpListAlloc};
 pub use alloc_ref_::BumpListAllocRef;
 pub use big_page_::BigPage;
 pub use boxed_::Box;

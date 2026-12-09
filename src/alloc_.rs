@@ -12,8 +12,8 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::big_page_::{BigGeometry, BigPage, BigPageHeader};
 use crate::{
+    big_page_::{BigGeometry, BigPage, BigPageHeader},
     error_::BumpListAllocError,
     free_list_::{AllocStrategy, FreeListConfig, FreeListMode, FreeListStrategy, NoFreeList},
     init_page_::InitPage,
@@ -80,6 +80,22 @@ unsafe fn deallocate_(ptr: NonNull<u8>, layout: Layout) {
     // `release_page_` 在页变空时会通过 Page 的 owner 指针把回收升级给本分配器。
     let _ = Page::release_page_(page, header_cell);
 }
+
+/// Abstraction of BumpListAlloc types with various alloc strategy.
+pub trait TrBumpListAlloc: Allocator {
+    /// The strategy used by this kind of bump list allocator
+    type Strategy: AllocStrategy;
+
+    /// Get the configured page size for this bump.
+    fn page_size(&self) -> PageSize;
+
+    /// Return whether free list enabled.
+    fn free_list_enabled(&self) -> bool;
+
+    /// Return whether big page allocation enabled.
+    fn big_page_enabled(&self) -> bool;
+}
+
 
 /// 与 `A` 无关的分配器核心：页大小、共享状态、页链表与页 backing。
 ///
@@ -1442,7 +1458,11 @@ impl BumpListCore {
 /// 容纳元数据，或底层分配器申请失败）。
 #[repr(transparent)]
 // qual:allow(srp, god_struct) reason: "free_list_enabled 是编译期查询，不与实例字段聚类"
-pub struct BumpListAlloc<S: AllocStrategy = NoFreeList, A: Allocator + Send = Global> {
+pub struct BumpListAlloc<S = NoFreeList, A = Global>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
     /// 第一页：`Page`、`BumpListCore` 与 `MaybeUninit<A>` 都在它里面。
     page_: NonNull<InitPage<A>>,
 
@@ -1457,15 +1477,47 @@ pub struct BumpListAlloc<S: AllocStrategy = NoFreeList, A: Allocator + Send = Gl
 // `state_` 由页锁保护；第一页在构造后地址稳定，移动句柄只移动指针。`A` 的 `Send`
 // 允许整个 allocator（包括最终从第一页移出的 A）转移线程；`S` 是零大小标记，不承载
 // 状态，也不影响线程安全。
-unsafe impl<S: AllocStrategy, A: Allocator + Send> Send for BumpListAlloc<S, A> {}
+unsafe impl<S, A> Send for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{}
 
 // SAFETY: 共享 `&BumpListAlloc` 时，链表由 list lock 保护，页状态由页锁保护；
 // 所有对底层分配器 `A` 的调用都由 backing lock 串行化，`A: Send` 足以让这把锁把
 // A 的独占访问安全地借给任意线程。Page 的 `links_` / `state_` 使用 `UnsafeCell`，
 // 分别由两把锁保护不相交字段；第一页在句柄共享期间不会移动。
-unsafe impl<S: AllocStrategy, A: Allocator + Send> Sync for BumpListAlloc<S, A> {}
+unsafe impl<S, A> Sync for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{}
 
-impl<S: AllocStrategy, A: Allocator + Send> Clone for BumpListAlloc<S, A> {
+impl<S, A> TrBumpListAlloc for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
+    type Strategy = S;
+
+    fn page_size(&self) -> PageSize {
+        BumpListAlloc::page_size(self)
+    }
+
+    fn free_list_enabled(&self) -> bool {
+        BumpListAlloc::free_list_enabled(self)
+    }
+
+    fn big_page_enabled(&self) -> bool {
+        BumpListAlloc::big_page_enabled(self)
+    }
+}
+
+impl<S, A> Clone for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
     /// 克隆句柄：增加第一页 Core 中的引用计数，不申请 Page，不复制 `A`。
     ///
     /// # Panics
@@ -1487,7 +1539,11 @@ impl<S: AllocStrategy, A: Allocator + Send> Clone for BumpListAlloc<S, A> {
     }
 }
 
-impl<S: AllocStrategy, A: Allocator + Send> Drop for BumpListAlloc<S, A> {
+impl<S, A> Drop for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
     fn drop(&mut self) {
         let last = self.core_().release_ref_();
         if last {
@@ -1498,7 +1554,11 @@ impl<S: AllocStrategy, A: Allocator + Send> Drop for BumpListAlloc<S, A> {
     }
 }
 
-impl<S: AllocStrategy, A: Allocator + Send> BumpListAlloc<S, A> {
+impl<S, A> BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
     /// 当前实例的页大小。
     ///
     /// # Examples
@@ -1726,7 +1786,11 @@ impl BumpListAlloc<NoFreeList, Global> {
     }
 }
 
-unsafe impl<S: AllocStrategy, A: Allocator + Send> Allocator for BumpListAlloc<S, A> {
+unsafe impl<S, A> Allocator for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.core_().allocate_(layout)
     }
@@ -1748,7 +1812,11 @@ unsafe impl<S: AllocStrategy, A: Allocator + Send> Allocator for BumpListAlloc<S
 // 在同样溢出下直接 abort。考虑到改 abort 需要新增 `#![feature(core_intrinsics)]`、
 // 扩大未稳定 API 面，本 crate 选择保留 `panic!` 并在文档中明确记录该偏差，理由见
 // `dev-notes/clone-refcount-20261119-1955.md`。
-unsafe impl<S: AllocStrategy, A: Allocator + Send> AllocatorClone for BumpListAlloc<S, A> {}
+unsafe impl<S, A> AllocatorClone for BumpListAlloc<S, A>
+where
+    S: AllocStrategy,
+    A: Allocator + Send,
+{}
 
 #[cfg(test)]
 mod tests_ {
