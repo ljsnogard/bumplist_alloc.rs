@@ -70,15 +70,6 @@ pub struct Box<'a, T: ?Sized> {
 }
 
 impl<'a, T: ?Sized> Box<'a, T> {
-    /// 从 arena 分配出的裸指针接管所有权。
-    #[cfg(feature = "denco_arena")]
-    pub(crate) fn from_raw_(raw: NonNull<T>) -> Self {
-        Box {
-            ptr_: raw,
-            _marker_: PhantomData,
-        }
-    }
-
     /// 从 arena 块的裸指针接管所有权。
     ///
     /// # Safety

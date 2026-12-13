@@ -5,10 +5,9 @@
 //! `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>` 的 `Allocator` 与 `AllocatorClone` 由
 //! std 的 `alloc` 侧直接提供。这些场景都不需要本模块转发。
 //!
-//! [`BumpListAllocRef`] 的真正用途是转发**本 crate 自己需要的 trait**：`denco_arena`
-//! 特性下的 `TrArena` / `TrArenaBytes` / `TrAllocSource`，以及把 `Box` 等没有
-//! `AllocatorClone` 的稳定 `Deref` 句柄投影成显式 allocator 类型。它不是新的 arena，
-//! 也没有新的页管理；真正的分配仍然由内部的 [`BumpListAlloc`] 完成。
+//! [`BumpListAllocRef`] 的用途是把 `Box` 等没有 `AllocatorClone` 的稳定 `Deref`
+//! 句柄投影成显式 allocator 类型。它不是新的 arena，也没有新的页管理；真正的分配
+//! 仍然由内部的 [`BumpListAlloc`] 完成。
 //!
 //! # `AllocatorClone` 的约束
 //!
@@ -24,9 +23,9 @@
 //!
 //! `BumpListAlloc` itself implements `Allocator` / `AllocatorClone`; `&BumpListAlloc`
 //! gets `Allocator` from core's blanket `&A` impl, and `Arc` / `Rc` get both traits
-//! from std. `BumpListAllocRef` exists to forward this crate's own traits (the denco
-//! arena traits under `denco_arena`, and explicit allocator typing for `Box`-like
-//! handles). Its `AllocatorClone` impl is gated on `D: TrStableCloneHandle`, because
+//! from std. `BumpListAllocRef` exists to give `Box`-like stable `Deref` handles an
+//! explicit allocator type. Its `AllocatorClone` impl is gated on
+//! `D: TrStableCloneHandle`, because
 //! `D: Clone` alone is a safe trait that cannot promise clone equivalence.
 
 use alloc::alloc::Global;
@@ -62,8 +61,8 @@ use crate::{AllocStrategy, BumpListAlloc, NoFreeList, TrStableCloneHandle};
 /// `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>`）时，包装还实现 [`AllocatorClone`]：
 /// 这是 `AllocatorClone` 对「clone 后仍等价、move / drop 不失效、clone 不 unwind」
 /// 的 unsafe 要求。`BumpListAlloc` 自身可以安全移动，因此普通的 `&arena` /
-/// `Arc<arena>` / `Rc<arena>` 通常不需要再包一层；本类型主要服务于 `denco_arena`
-/// 的 trait 转发与 `Box` 这类需要显式 allocator 类型的场景。
+/// `Arc<arena>` / `Rc<arena>` 通常不需要再包一层；本类型主要服务于 `Box` 这类
+/// 需要显式 allocator 类型的场景。
 ///
 /// # Examples
 ///
@@ -198,81 +197,6 @@ where
 {
 }
 
-#[cfg(feature = "denco_arena")]
-mod denco_impls_ {
-    //! `denco_arena` 特性下的 arena 转发。
-
-    use abs_denco::de::{TrAllocSource, TrArena, TrArenaBytes};
-    use core::{alloc::Allocator, ops::Deref};
-
-    use super::BumpListAllocRef;
-    use crate::{AllocStrategy, BumpListAlloc};
-
-    impl<'alloc, D, S, A> TrArena<'alloc> for BumpListAllocRef<D, S, A>
-    where
-        D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + AllocStrategy,
-        A: 'alloc + Allocator + Send,
-    {
-        type Error = <BumpListAlloc<S, A> as TrArena<'alloc>>::Error;
-
-        type Ref<T: 'alloc>
-            = <BumpListAlloc<S, A> as TrArena<'alloc>>::Ref<T>
-        where
-            Self: 'alloc;
-
-        type AllocValueAsync<'a, T>
-            = <BumpListAlloc<S, A> as TrArena<'alloc>>::AllocValueAsync<'a, T>
-        where
-            'alloc: 'a,
-            T: 'alloc + 'a,
-            Self: 'alloc + 'a;
-
-        fn alloc_value_async<'a, T>(&'alloc self, value: T) -> Self::AllocValueAsync<'a, T>
-        where
-            'alloc: 'a,
-            T: 'alloc + 'a,
-            Self: 'alloc + 'a,
-        {
-            let bump: &'alloc BumpListAlloc<S, A> = self.inner_.deref();
-            TrArena::alloc_value_async(bump, value)
-        }
-    }
-
-    impl<'alloc, D, S, A> TrArenaBytes<'alloc> for BumpListAllocRef<D, S, A>
-    where
-        D: 'alloc + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + AllocStrategy,
-        A: 'alloc + Allocator + Send,
-    {
-        type AllocBytesAsync<'a>
-            = <BumpListAlloc<S, A> as TrArenaBytes<'alloc>>::AllocBytesAsync<'a>
-        where
-            'alloc: 'a,
-            Self: 'alloc + 'a;
-
-        fn alloc_bytes_async<'a>(&'alloc self, src: &'a [u8]) -> Self::AllocBytesAsync<'a>
-        where
-            'alloc: 'a,
-            Self: 'alloc + 'a,
-        {
-            let bump: &'alloc BumpListAlloc<S, A> = self.inner_.deref();
-            TrArenaBytes::alloc_bytes_async(bump, src)
-        }
-    }
-
-    impl<'alloc, D, S, A> TrAllocSource<'alloc, BumpListAllocRef<D, S, A>> for BumpListAllocRef<D, S, A>
-    where
-        D: 'alloc + Clone + Deref<Target = BumpListAlloc<S, A>>,
-        S: 'alloc + AllocStrategy,
-        A: 'alloc + Allocator + Send,
-    {
-        fn alloc_from(arena: &'alloc BumpListAllocRef<D, S, A>) -> Self {
-            arena.clone()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests_ {
     use alloc::{rc::Rc, sync::Arc, vec::Vec};
@@ -320,46 +244,5 @@ mod tests_ {
         rc_values.extend_from_slice(&[6u32, 7u32]);
         drop(rc_clone);
         assert_eq!(&rc_values[..], &[6u32, 7u32]);
-    }
-    /// 测试 denco 的 `TrAllocSource` / `TrArena` 转发到内部 `BumpListAlloc`。
-    /// Test that denco's `TrAllocSource` / `TrArena` forward to the inner `BumpListAlloc`.
-    ///
-    /// - 手段 / Means: 用 `BumpListAllocRef` 克隆出 `TrAllocSource`，再通过 `TrArena`
-    ///   分配一个 `u32` 并立即驱动 future 完成。
-    /// - 判定 / Verdict: 克隆句柄可用；分配回来的 `Box` deref 后等于原值。
-    #[cfg(feature = "denco_arena")]
-    #[test]
-    fn alloc_ref_denco_traits_forward_() {
-        use core::{
-            future::Future,
-            pin::pin,
-            task::{Context, Poll, Waker},
-        };
-
-        use abs_denco::de::{TrAllocSource, TrArena};
-
-        fn block_on_<TyFut>(future: TyFut) -> TyFut::Output
-        where
-            TyFut: Future,
-        {
-            let mut cx = Context::from_waker(Waker::noop());
-            let mut future = pin!(future);
-            loop {
-                match future.as_mut().poll(&mut cx) {
-                    Poll::Ready(output) => return output,
-                    Poll::Pending => core::hint::spin_loop(),
-                }
-            }
-        }
-
-        let bump = BumpListAlloc::new(PageSize::P2K).expect("P2K 应当受支持");
-        let handle = BumpListAllocRef::new(&bump);
-        let copy = <BumpListAllocRef<&BumpListAlloc> as TrAllocSource<
-            '_,
-            BumpListAllocRef<&BumpListAlloc>,
-        >>::alloc_from(&handle);
-        let value =
-            block_on_(TrArena::alloc_value_async(&copy, 42u32)).expect("arena 分配应当成功");
-        assert_eq!(*value, 42u32);
     }
 }

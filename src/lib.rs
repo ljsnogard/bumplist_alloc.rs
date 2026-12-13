@@ -103,8 +103,6 @@ mod alloc_;
 mod alloc_ref_;
 mod big_page_;
 mod boxed_;
-#[cfg(feature = "denco_arena")]
-mod denco_arena_;
 mod error_;
 mod free_list_;
 mod init_page_;
@@ -120,8 +118,6 @@ pub use alloc_::{BumpListAlloc, TrBumpListAlloc};
 pub use alloc_ref_::BumpListAllocRef;
 pub use big_page_::BigPage;
 pub use boxed_::Box;
-#[cfg(feature = "denco_arena")]
-pub use denco_arena_::BumpListArenaError;
 pub use error_::BumpListAllocError;
 #[cfg(feature = "tree_index")]
 pub use free_list_::TreeFit;
@@ -136,7 +132,4 @@ pub use stats_::BumpListStats;
 /// 导出依赖的 crate
 pub mod x_deps {
     pub use abs_mm;
-
-    #[cfg(feature = "denco_arena")]
-    pub use abs_denco;
 }

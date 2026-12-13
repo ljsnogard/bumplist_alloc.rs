@@ -198,8 +198,8 @@ cargo test --features std
   单指针、可移动的，`BumpListAlloc` 实现引用计数式 `Clone` 与 `AllocatorClone`
   （clone 仍指向同一 arena）；`Arc<BumpListAlloc>` / `Rc<BumpListAlloc>` 的
   `Allocator` / `AllocatorClone` 由 std 的 `alloc` 侧直接提供，无需本 crate 转发；
-- `BumpListAllocRef`：把稳定 `Deref` 句柄适配成本地 allocator 类型，用于
-  `denco_arena` 的 `TrArena` / `TrArenaBytes` / `TrAllocSource` 转发与 `Box` 等场景；
+- `BumpListAllocRef`：把稳定 `Deref` 句柄适配成本地 allocator 类型，用于 `Box`
+  等需要显式 allocator 类型的场景；
   只有受信任句柄（`&BumpListAlloc` / `Arc<BumpListAlloc>` / `Rc<BumpListAlloc>`，
   或自定义 `unsafe impl TrStableCloneHandle`）才让包装实现 `AllocatorClone`；
 - `BigPage` 策略：`BumpListAlloc::with_big_page` / `with_policy::<BigPage<...>>` 支持
@@ -220,9 +220,6 @@ cargo test --features std
   用 B 树按空闲块尺寸做 O(log n) best-fit 索引。默认构建**不引入**该依赖，`TreeFit` 也仅在
   开启该特性时导出；适合空闲块/页很多、在意查找耗时的碎片化场景。多策略对比见
   [`BENCHMARKS.md`](BENCHMARKS.md)；
-- `denco_arena`：额外实现 `abs_denco::de::TrArena` / `TrArenaBytes`，让
-  `MpDecoder::new_in` 可以把字符串 / 字节切片分配进同一个分配器；`TrArena::Ref<T>` 是
-  `Box`，析构时运行 `T` 的析构函数并调用 `Page::release_page_` 把块归还到页内；
 - `stats`（**观测，可选**）：为每个实例提供 `stats()` / `reset_peak()`，返回普通页数
   （含永远保留的第一页）、大页数、`Layout::size()` 口径的存活字节、峰值字节与成功
   分配 / 释放次数；计数由 clone 句柄共享、全部是 `Relaxed` 原子，`stats()` O(1) 且

@@ -1543,8 +1543,8 @@ impl BumpListCore {
 /// `BumpListAlloc::clone` 只增加第一页 Core 里的引用计数，不复制 Page，也不复制底层
 /// 分配器 `A`；所有 clone 共享同一个 arena。最后一个句柄析构时才归还所有 Page 与
 /// 第一页内存。`Arc` / `Rc` 可以直接作为外部共享句柄（std 已为它们提供
-/// `Allocator` / `AllocatorClone`）；需要转发 `denco_arena` 的 arena trait 或适配
-/// `Box` 等稳定 `Deref` 句柄时再用 [`BumpListAllocRef`](crate::BumpListAllocRef)。
+/// `Allocator` / `AllocatorClone`）；需要适配 `Box` 等稳定 `Deref` 句柄时
+/// 再用 [`BumpListAllocRef`](crate::BumpListAllocRef)。
 ///
 /// # 线程安全
 ///
@@ -2002,49 +2002,6 @@ mod tests_ {
     use super::*;
     use crate::page_::Page;
     use std::vec::Vec;
-
-    /// 测试 `TrArena` 的 `Box` 析构后把块归还给页。
-    /// Test that dropping a `TrArena` `Box` releases its block back to the page.
-    ///
-    /// - 手段：用 `TrArena::alloc_value_async` 分配一个 `u64`，检查 live 为 1；drop 句柄后再检查。
-    /// - 判定：drop 后 live 回到 0，且唯一空页仍被保留为 tail（页数为 1）。
-    ///
-    /// - Means: allocate a `u64` through `TrArena::alloc_value_async`, observe live == 1,
-    ///   then drop the handle.
-    /// - Verdict: live returns to 0 and the single empty page is kept as the tail (page
-    ///   count stays 1).
-    #[cfg(feature = "denco_arena")]
-    #[test]
-    fn denco_arena_box_release_returns_block_() {
-        use core::{
-            future::Future,
-            pin::pin,
-            task::{Context, Poll, Waker},
-        };
-
-        use abs_denco::de::TrArena;
-
-        fn block_on_<TyFut>(future: TyFut) -> TyFut::Output
-        where
-            TyFut: Future,
-        {
-            let mut cx = Context::from_waker(Waker::noop());
-            let mut future = pin!(future);
-            loop {
-                match future.as_mut().poll(&mut cx) {
-                    Poll::Ready(output) => return output,
-                    Poll::Pending => core::hint::spin_loop(),
-                }
-            }
-        }
-
-        let bump = BumpListAlloc::new(crate::PageSize::P4K).expect("4 KiB 页应当受支持");
-        let value = block_on_(bump.alloc_value_async(7u64)).expect("arena 分配应当成功");
-        assert_eq!(count_live_(&bump), 1u16);
-        drop(value);
-        assert_eq!(count_live_(&bump), 0u16);
-        assert_eq!(count_pages_(&bump), 1usize);
-    }
 
     fn count_pages_(bump: &BumpListAlloc<NoFreeList, Global>) -> usize {
         // SAFETY: 单线程测试，没有并发访问。
