@@ -29,6 +29,12 @@
   `fits_page_` 收紧为“一定能放进全新普通页”的 span 上界；删除 `big_page` 特性，
   不升版本。本地摘要见
   [`big-page-policy-20261206-2357.md`](big-page-policy-20261206-2357.md)。
+- [#5 `feature(stats)`：`BumpListAlloc` 增加页数 / live bytes / 峰值统计](https://github.com/ljsnogard/bumplist_alloc.rs/issues/5) ——
+  **已实施（2026-12-13，定稿于 #5）**：新增 `stats` Cargo 特性；`BumpListStats` +
+  `BumpListAlloc::stats` / `reset_peak`，并在该特性下扩展 `TrBumpListAlloc`；
+  计数落在共享 `BumpListCore`，覆盖普通页 / 大页 / `Allocator::deallocate` /
+  `Box::drop` 四条路径；关闭特性时零布局与零热路径开销。口径与验证见
+  [`stats-20261213-1130.md`](stats-20261213-1130.md)。
 - 关联：`ljsnogard/smux_v1.rs#1`（用 `bumplist_alloc` 取代 `sw-scope`）。
 
 ---

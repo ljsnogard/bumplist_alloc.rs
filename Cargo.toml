@@ -16,6 +16,9 @@ denco_arena = ["dep:abs_denco"]
 # 开启后，`BumpListAlloc` 析构时可以把未释放块的警告写到 stderr；
 # 库本身默认不依赖 std。
 std = []
+# 为每个实例打开页数 / 存活字节 / 峰值 / 分配释放次数统计。
+# 关闭时 `BumpListCore` 不含统计字段，热路径没有额外指令。
+stats = []
 
 [[bench]]
 name = "small_alloc"

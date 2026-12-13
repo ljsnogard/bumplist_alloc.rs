@@ -634,7 +634,15 @@ impl<T: ?Sized> Drop for Box<'_, T> {
         // cell 下标可 O(1) 反推 Page 首地址。块此刻仍然活跃，Page 在归还前有效。
         unsafe {
             let (page, header_cell) = self.locate_page_();
+            #[cfg(feature = "stats")]
+            // SAFETY: 块仍活跃；`'a` 借住 arena，Core 在本次释放期间有效。必须在
+            // `release_page_` 之前取 owner：释放可能归还页本身。
+            let core = page.as_ref().owner_ptr_();
             Page::release_page_(page, header_cell);
+            #[cfg(feature = "stats")]
+            // SAFETY: owner 在释放前捕获；Core 由 `'a` 借住的 arena 保证存活，这里只
+            // 做原子计数，不再解引用 Page。
+            core.as_ref().record_dealloc_(size);
         }
     }
 }

@@ -223,6 +223,12 @@ cargo test --features std
 - `denco_arena`：额外实现 `abs_denco::de::TrArena` / `TrArenaBytes`，让
   `MpDecoder::new_in` 可以把字符串 / 字节切片分配进同一个分配器；`TrArena::Ref<T>` 是
   `Box`，析构时运行 `T` 的析构函数并调用 `Page::release_page_` 把块归还到页内；
+- `stats`（**观测，可选**）：为每个实例提供 `stats()` / `reset_peak()`，返回普通页数
+  （含永远保留的第一页）、大页数、`Layout::size()` 口径的存活字节、峰值字节与成功
+  分配 / 释放次数；计数由 clone 句柄共享、全部是 `Relaxed` 原子，`stats()` O(1) 且
+  无锁。默认关闭时 `BumpListCore` 不含统计字段、热路径没有额外指令；开启后每次分配 /
+  释放增加少量原子操作，适合长测归因与 CI 门禁，不建议放进极致性能路径。该特性下
+  `TrBumpListAlloc` 额外要求 `stats` / `reset_peak` 两个方法；
 - `BumpListAlloc` 的 `Clone` 只增加第一页 Core 里的引用计数，不复制 arena；`Arc` /
   `Rc` 可以直接作为外部共享句柄；
 - 默认 `A = Global`；`A: Send` 时 `BumpListAlloc` 是 `Send + Sync`（`A` 的访问由
@@ -236,6 +242,7 @@ cargo test --features std
 
 ```bash
 cargo test
+cargo test --features stats
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check

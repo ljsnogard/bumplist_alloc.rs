@@ -12,6 +12,8 @@ use core::{
     ptr::NonNull,
 };
 
+#[cfg(feature = "stats")]
+use crate::stats_::{BumpListStats, Stats};
 use crate::{
     big_page_::{BigGeometry, BigPage, BigPageHeader},
     error_::BumpListAllocError,
@@ -77,8 +79,15 @@ unsafe fn deallocate_(ptr: NonNull<u8>, layout: Layout) {
     }
     // SAFETY: 块仍然活跃；由用户块首址反推 Page 与块头（含对齐 padding 的情况）。
     let (page, header_cell) = unsafe { Page::locate_block_(ptr) };
+    #[cfg(feature = "stats")]
+    // SAFETY: 块仍活跃；创建它的 Core 在 `Allocator::deallocate` 调用期间必然存活。
+    let core = unsafe { page.as_ref().owner_ptr_() };
     // `release_page_` 在页变空时会通过 Page 的 owner 指针把回收升级给本分配器。
     let _ = Page::release_page_(page, header_cell);
+    #[cfg(feature = "stats")]
+    // SAFETY: owner 在 `release_page_` 前捕获；即使页已被归还，Core 仍由调用方的
+    // 句柄保证存活，这里只做原子计数，不再解引用 Page。
+    unsafe { core.as_ref() }.record_dealloc_(layout.size());
 }
 
 /// Abstraction of BumpListAlloc types with various alloc strategy.
@@ -94,8 +103,48 @@ pub trait TrBumpListAlloc: Allocator {
 
     /// Return whether big page allocation enabled.
     fn big_page_enabled(&self) -> bool;
-}
 
+    /// 返回本实例的统计快照。
+    ///
+    /// 仅在启用 `stats` 特性时存在。本方法与 [`BumpListAlloc::stats`] 语义相同：
+    /// 各字段使用 `Relaxed` 原子读取，不构成一致快照；字段口径见
+    /// [`BumpListStats`]。
+    ///
+    /// 启用 `stats` 特性后，本 trait 的实现者必须提供本方法与
+    /// [`TrBumpListAlloc::reset_peak`]。这是 `stats` 特性下的公开 API 扩展，特性
+    /// 关闭时 trait 与原来的三个方法完全一致。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize, TrBumpListAlloc};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P4K)?;
+    /// assert_eq!(bump.stats().pages, 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "stats")]
+    fn stats(&self) -> BumpListStats;
+
+    /// 把峰值重置为当前的 `live_bytes`。
+    ///
+    /// 仅在启用 `stats` 特性时存在。当前没有存活块时等价于把峰值清零；有存活块时
+    /// 峰值不会低于当前 `live_bytes`，避免出现 `peak_bytes < live_bytes` 的不变量
+    /// 破坏。并发下重置可能丢失同时发生的新峰值。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize, TrBumpListAlloc};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P4K)?;
+    /// bump.reset_peak();
+    /// assert_eq!(bump.stats().peak_bytes, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "stats")]
+    fn reset_peak(&self);
+}
 
 /// 与 `A` 无关的分配器核心：页大小、共享状态、页链表与页 backing。
 ///
@@ -131,6 +180,9 @@ pub(crate) struct BumpListCore {
     /// `TreeFit` 策略的全局 B 树索引（由 list lock 保护）。
     #[cfg(feature = "tree_index")]
     free_tree_: UnsafeCell<FreeTree>,
+    /// `stats` 特性的实例级计数；特性关闭时不存在，`BumpListCore` 保持原布局。
+    #[cfg(feature = "stats")]
+    stats_: Stats,
 }
 
 impl BumpListCore {
@@ -160,6 +212,8 @@ impl BumpListCore {
                 Ok(tree) => tree,
                 Err(_) => unreachable!("TreeKey 布局总是合法"),
             }),
+            #[cfg(feature = "stats")]
+            stats_: Stats::new_(),
         }
     }
 
@@ -176,6 +230,30 @@ impl BumpListCore {
     /// 当前实例是否启用大页策略。
     pub(crate) fn big_page_enabled_(&self) -> bool {
         self.free_list_.big_page_
+    }
+
+    /// 读取统计快照；仅 `stats` 特性下存在。
+    #[cfg(feature = "stats")]
+    pub(crate) fn stats_snapshot_(&self) -> BumpListStats {
+        self.stats_.snapshot_()
+    }
+
+    /// 记录一次成功分配；仅 `stats` 特性下存在。
+    #[cfg(feature = "stats")]
+    pub(crate) fn record_alloc_(&self, bytes: usize) {
+        self.stats_.record_alloc_(bytes);
+    }
+
+    /// 记录一次成功释放；仅 `stats` 特性下存在。
+    #[cfg(feature = "stats")]
+    pub(crate) fn record_dealloc_(&self, bytes: usize) {
+        self.stats_.record_dealloc_(bytes);
+    }
+
+    /// 重置峰值；仅 `stats` 特性下存在。
+    #[cfg(feature = "stats")]
+    pub(crate) fn reset_peak_(&self) {
+        self.stats_.reset_peak_();
     }
 
     /// 第一页 backing 申请 / 归还使用的字节数。
@@ -227,11 +305,12 @@ impl BumpListCore {
         let page_mem = NonNull::slice_from_raw_parts(mem.cast::<u8>(), page_bytes);
         // SAFETY: page_mem 是刚申请、恰好 page_bytes 字节、按 Page 对齐的独占内存；
         // Page 头占用不超过 page_bytes。
-        Ok(
-            unsafe {
-                Page::init_in_place_(page_mem, NonNull::from(self), Page::CELLS as CellIndex)
-            },
-        )
+        let page = unsafe {
+            Page::init_in_place_(page_mem, NonNull::from(self), Page::CELLS as CellIndex)
+        };
+        #[cfg(feature = "stats")]
+        self.stats_.page_created_();
+        Ok(page)
     }
 
     /// 归还一个已摘链、已 drain 的普通 Page。
@@ -255,6 +334,8 @@ impl BumpListCore {
             // SAFETY: 由调用方保证 page/layout 契约。
             unsafe { backing.deallocate(page.cast::<u8>(), layout) };
         }
+        #[cfg(feature = "stats")]
+        self.stats_.page_released_();
     }
 
     /// 把新页追加到 `tail` 之后，并更新 `head_` / `tail_`。
@@ -421,6 +502,8 @@ impl BumpListCore {
             Self::link_after_(big, tail, page);
         }
         drop(list_guard);
+        #[cfg(feature = "stats")]
+        self.stats_.big_page_created_();
 
         Ok(Self::slice_(user, layout.size()))
     }
@@ -463,6 +546,8 @@ impl BumpListCore {
         // 串行化所有对 A 的调用。
         let _guard = self.lock_backing_();
         unsafe { self.backing_.as_ref().deallocate(raw, layout) };
+        #[cfg(feature = "stats")]
+        self.stats_.big_page_released_();
     }
 
     /// 零尺寸分配：不创建 Page，返回按对齐的悬垂地址。
@@ -1063,16 +1148,37 @@ impl BumpListCore {
             return Self::zero_sized_(layout.align());
         }
         if !self.fits_page_(layout) {
-            return if self.big_page_enabled_() {
+            let result = if self.big_page_enabled_() {
                 self.allocate_big_(layout)
             } else {
                 Err(AllocError)
             };
+            return self.finish_alloc_(result, layout.size());
         }
         if let Option::Some(ptr) = self.try_allocate_free_list_(layout) {
-            return Ok(Self::slice_(ptr, layout.size()));
+            return self.finish_alloc_(Ok(Self::slice_(ptr, layout.size())), layout.size());
         }
-        self.allocate_bump_(layout)
+        let result = self.allocate_bump_(layout);
+        self.finish_alloc_(result, layout.size())
+    }
+
+    /// 在成功分配后记录统计并原样返回结果。
+    ///
+    /// 所有分配出口共用这里，避免遗漏 free-list / bump / 大页中的某一条路径。
+    /// 特性关闭时本函数是恒等函数，会被内联消除。
+    #[inline]
+    fn finish_alloc_(
+        &self,
+        result: Result<NonNull<[u8]>, AllocError>,
+        size: usize,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        #[cfg(feature = "stats")]
+        if result.is_ok() {
+            self.record_alloc_(size);
+        }
+        #[cfg(not(feature = "stats"))]
+        let _ = size;
+        result
     }
 
     /// 在 tail 页 bump；tail 放不下时进入「回填旧页 / 开新页」慢路径。
@@ -1511,6 +1617,16 @@ where
     fn big_page_enabled(&self) -> bool {
         BumpListAlloc::big_page_enabled(self)
     }
+
+    #[cfg(feature = "stats")]
+    fn stats(&self) -> BumpListStats {
+        BumpListAlloc::stats(self)
+    }
+
+    #[cfg(feature = "stats")]
+    fn reset_peak(&self) {
+        BumpListAlloc::reset_peak(self)
+    }
 }
 
 impl<S, A> Clone for BumpListAlloc<S, A>
@@ -1615,6 +1731,69 @@ where
     // qual:api — public API, callers live outside this crate
     pub const fn big_page_enabled(&self) -> bool {
         S::BIG_PAGE
+    }
+
+    /// 返回本实例的统计快照。
+    ///
+    /// 仅在启用 `stats` 特性时存在。统计由实例共享：任何 clone 句柄看到的都是同一份
+    /// 计数。所有字段用 `Relaxed` 原子读取，不构成一致快照，字段口径见
+    /// [`BumpListStats`]。
+    ///
+    /// # 性能
+    ///
+    /// 开启 `stats` 后，每次成功分配 / 释放会增加少量 `Relaxed` 原子操作与一个峰值
+    /// 更新；页创建 / 归还、大页挂链 / 摘链各增加一次原子更新。`stats()` 本身只读
+    /// 六个原子，O(1) 且无锁。未开启 `stats` 时本方法与统计字段都不存在，热路径与
+    /// 原来完全一致。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize};
+    /// use core::alloc::{Allocator, Layout};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P4K)?;
+    /// assert_eq!(bump.stats().pages, 1);
+    ///
+    /// let layout = Layout::from_size_align(128, 8)?;
+    /// let block = Allocator::allocate(&bump, layout)?;
+    /// assert_eq!(bump.stats().live_bytes, 128);
+    /// assert_eq!(bump.stats().peak_bytes, 128);
+    /// // SAFETY: 块来自同一个 allocator 与 layout，且只释放一次。
+    /// unsafe { Allocator::deallocate(&bump, block.cast(), layout) };
+    /// assert_eq!(bump.stats().live_bytes, 0);
+    /// assert_eq!(bump.stats().peak_bytes, 128);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "stats")]
+    pub fn stats(&self) -> BumpListStats {
+        self.core_().stats_snapshot_()
+    }
+
+    /// 把峰值重置为当前的 `live_bytes`。
+    ///
+    /// 仅在启用 `stats` 特性时存在。当前没有存活块时等价于把峰值清零；有存活块时
+    /// 峰值不会低于当前 `live_bytes`，以保持 `peak_bytes >= live_bytes`。并发下重置
+    /// 可能丢失同时发生的新峰值，且与其它 `Relaxed` 观测一样不是全局一致的。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bumplist_alloc::{BumpListAlloc, PageSize};
+    /// use core::alloc::{Allocator, Layout};
+    ///
+    /// let bump = BumpListAlloc::new(PageSize::P4K)?;
+    /// let layout = Layout::from_size_align(64, 8)?;
+    /// let _block = Allocator::allocate(&bump, layout)?;
+    /// assert_eq!(bump.stats().peak_bytes, 64);
+    ///
+    /// bump.reset_peak();
+    /// assert_eq!(bump.stats().peak_bytes, 64);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "stats")]
+    pub fn reset_peak(&self) {
+        self.core_().reset_peak_();
     }
 
     /// 第一页的只读视图。

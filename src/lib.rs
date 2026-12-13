@@ -76,6 +76,13 @@
 //! allocate / deallocate 都通过它转发，并由 backing lock 串行化。第一页在构造时
 //! 申请；析构时先把 `A` 移出第一页，再用移出的 `A` 归还第一页本身。
 //!
+//! # `stats` 特性
+//!
+//! 启用 `stats` 后，每个实例可通过 `BumpListAlloc::stats()` 读取普通页数、大页数、
+//! 存活字节、峰值字节与分配 / 释放次数，通过 `BumpListAlloc::reset_peak()` 重置
+//! 峰值；clone 句柄共享同一份计数。计数使用 `Relaxed` 原子，关闭特性时 Core 不含
+//! 统计字段、热路径没有额外指令。字段口径见 `BumpListStats`。
+//!
 //! # `no_std` 与 `std` 特性
 //!
 //! 默认 `no_std`，只依赖 `core` 与 `alloc`。开启 `std` 特性后，[`BumpListAlloc`]
@@ -106,6 +113,8 @@ mod page_index_;
 mod page_size_;
 mod stable_handle_;
 mod state_;
+#[cfg(feature = "stats")]
+mod stats_;
 
 pub use alloc_::{BumpListAlloc, TrBumpListAlloc};
 pub use alloc_ref_::BumpListAllocRef;
@@ -121,6 +130,8 @@ pub use free_list_::{
 };
 pub use page_size_::{MAX_PAGE_BYTES, MAX_PAGE_CELLS, PageSize};
 pub use stable_handle_::TrStableCloneHandle;
+#[cfg(feature = "stats")]
+pub use stats_::BumpListStats;
 
 /// 导出依赖的 crate
 pub mod x_deps {
