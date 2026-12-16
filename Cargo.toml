@@ -36,5 +36,5 @@ bumpalo = "3"
 
 [dependencies]
 # 仅在 `tree_index` 特性下启用：用 B 树索引空闲块尺寸（实验）。
-bplus_tree_cmp = { path = "../../bplus_tree_cmp", optional = true }
+bplus_tree_cmp = { git = "https://github.com/ljsnogard/bumplist_alloc.rs", optional = true }
 abs_mm = { git = "https://github.com/ljsnogard/abs_mm.git", branch = "dev/0.3.0" }
